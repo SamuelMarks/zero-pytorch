@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import ml_switcheroo_compiler.ops as _ops
 import ml_switcheroo_compiler.ops.creation as _creation
 import ml_switcheroo_compiler.ops.linalg.decompositions as _linalg_decompositions
-import ml_switcheroo_compiler.ops.linalg.einsum_frontend as _linalg_einsum
+import ml_switcheroo_compiler.ops.linalg.einsum_api as _linalg_einsum
 import ml_switcheroo_compiler.ops.reductions as _reductions
 import ml_switcheroo_compiler.ops.shape.indexing as _shape_indexing
 import ml_switcheroo_compiler.ops.shape.pad_and_tile as _shape_pad_and_tile
@@ -24,6 +24,7 @@ from ml_switcheroo_compiler.core.tensor import (
     TensorConfig as _TensorConfig,
 )
 from ml_switcheroo_compiler.ops.base import get_op
+from ml_switcheroo_compiler.ops.dispatcher import dispatch_multi_op
 from ml_switcheroo_compiler.ops.shape.dynamic_slicing import (
     dynamic_slice as _dynamic_slice,
 )
@@ -62,6 +63,92 @@ from .autograd import set_grad_enabled as set_grad_enabled
 from .sparse import sparse_coo_tensor as sparse_coo_tensor
 
 _ = (_TensorConfig, _linalg_decompositions)
+
+
+def _resolve_dtype(dtype: DTypeLike) -> DType | None:
+    """Resolve optional `DTypeLike` to a concrete compiler `DType`.
+
+    Args:
+        dtype: Optional `DType` enum or string name.
+
+    Returns:
+        Resolved `DType` or `None`.
+    """
+    return (
+        None if dtype is None else (dtype if isinstance(dtype, DType) else DType(dtype))
+    )
+
+
+def _coerce_dim(value: OpArg) -> int:
+    """Coerce a dimension size token to a Python `int`.
+
+    Args:
+        value: Dimension argument (`int`, `float`, `bool`, or `Tensor`).
+
+    Returns:
+        Integer dimension length.
+    """
+    return (
+        int(value.item().real)
+        if isinstance(value, Tensor)
+        else (int(value) if isinstance(value, (int, float, bool)) else 0)
+    )
+
+
+def _coerce_number(value: OpArg) -> int | float:
+    """Coerce a scalar or 0-D tensor argument to `int | float` preserving integers.
+
+    Args:
+        value: Numeric argument (`int`, `float`, `bool`, or `Tensor`).
+
+    Returns:
+        Numeric `int` or `float` scalar value.
+    """
+    return (
+        int(value)
+        if isinstance(value, int) and not isinstance(value, bool)
+        else (
+            float(value.item().real)
+            if isinstance(value, Tensor)
+            else (float(value) if isinstance(value, (float, bool)) else 0.0)
+        )
+    )
+
+
+def _resolve_shape(size: tuple[OpArg, ...]) -> tuple[int, ...]:
+    """Normalize variadic `*size` or nested shape sequence into `tuple[int, ...]`.
+
+    Args:
+        size: Variadic shape arguments passed to a creation operator.
+
+    Returns:
+        Normalized integer shape tuple.
+    """
+    raw: Sequence[OpArg] = (
+        size[0] if len(size) == 1 and isinstance(size[0], (tuple, list)) else size
+    )
+    return tuple(_coerce_dim(d) for d in raw)
+
+
+def _resolve_tensordot_axes(
+    raw: OpArg,
+) -> int | tuple[Sequence[int], Sequence[int]]:
+    """Normalize `dims`/`axes` argument for `tensordot`.
+
+    Args:
+        raw: Integer axis count or 2-tuple of axis index sequences.
+
+    Returns:
+        Normalized `int` or `(axes_a, axes_b)` pair.
+    """
+    return (
+        (
+            _resolve_shape((raw[0],)),
+            _resolve_shape((raw[1],)),
+        )
+        if isinstance(raw, (tuple, list)) and len(raw) == 2
+        else _coerce_dim(raw)
+    )
 
 
 def abs(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
@@ -164,8 +251,8 @@ def all(
 
 
 def allclose(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     rtol: float = 1e-05,
     atol: float = 1e-08,
     equal_nan: bool = False,
@@ -249,10 +336,15 @@ def arange(
     Returns:
         Tensor: A new tensor with the arange operation applied.
     """
-    _ = (end, dtype, layout, device, pin_memory)
-    res = _ops.arange(
-        *[a._tensor if isinstance(a, Tensor) else a for a in args], **kwargs
+    _ = (layout, device, pin_memory, kwargs)
+    start_val: float = _coerce_number(args[0]) if len(args) >= 1 else 0
+    stop_val: float | None = (
+        _coerce_number(args[1])
+        if len(args) >= 2
+        else (_coerce_number(end) if end is not None else None)
     )
+    step_val: float = _coerce_number(args[2]) if len(args) >= 3 else 1
+    res = _ops.arange(start_val, stop_val, step_val, dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
@@ -413,8 +505,8 @@ def bitcast(*args: OpArg, **kwargs: OpArg) -> Tensor:
 
 
 def bitwise_and(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -437,7 +529,7 @@ def bitwise_and(
 
 
 def bitwise_not(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     *,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -458,8 +550,8 @@ def bitwise_not(
 
 
 def bitwise_or(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -482,8 +574,8 @@ def bitwise_or(
 
 
 def bitwise_xor(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -506,7 +598,7 @@ def bitwise_xor(
 
 
 def broadcast_to(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     size: OpArg = None,
     *args: OpArg,
     **kwargs: OpArg,
@@ -579,7 +671,7 @@ def ceil(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
 
 
 def cholesky(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     upper: bool = False,
     *,
     out: Tensor | None = None,
@@ -746,7 +838,7 @@ def deg2rad(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
     return _wrap(res)
 
 
-def det(input: TensorLike = None, *args: OpArg, **kwargs: OpArg) -> Tensor:
+def det(input: TensorLike | None = None, *args: OpArg, **kwargs: OpArg) -> Tensor:
     """Applies the det operation.
 
     Args:
@@ -763,7 +855,7 @@ def det(input: TensorLike = None, *args: OpArg, **kwargs: OpArg) -> Tensor:
 
 
 def diag(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     diagonal: int = 0,
     *,
     out: Tensor | None = None,
@@ -780,8 +872,8 @@ def diag(
     Returns:
         Tensor: A new tensor with the diag operation applied.
     """
-    _ = (diagonal, out)
-    res = _ops.diag(_to_tensor(input), **kwargs)
+    _ = (out, kwargs)
+    res = _ops.diag(_to_tensor(input), diagonal=diagonal)
     return _wrap(res)
 
 
@@ -823,8 +915,8 @@ def divide(
 
 
 def dot(
-    input: TensorLike = None,
-    tensor: TensorLike = None,
+    input: TensorLike | None = None,
+    tensor: TensorLike | None = None,
     *,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -855,8 +947,20 @@ def dynamic_slice(*args: OpArg, **kwargs: OpArg) -> Tensor:
     Returns:
         Tensor: A new tensor with the dynamic_slice operation applied.
     """
+    _ = kwargs
+    operand = _to_tensor(args[0] if len(args) >= 1 else None)
+    raw_starts = args[1] if len(args) >= 2 else ()
+    starts_seq: Sequence[OpArg] = (
+        raw_starts if isinstance(raw_starts, (tuple, list)) else (raw_starts,)
+    )
+    raw_sizes = args[2] if len(args) >= 3 else ()
+    sizes_seq: Sequence[OpArg] = (
+        raw_sizes if isinstance(raw_sizes, (tuple, list)) else (raw_sizes,)
+    )
     res = _dynamic_slice(
-        *[a._tensor if isinstance(a, Tensor) else a for a in args], **kwargs
+        operand,
+        [_to_tensor(s) for s in starts_seq],
+        [_coerce_dim(s) for s in sizes_seq],
     )
     return _wrap(res)
 
@@ -871,8 +975,8 @@ def eigh(*args: OpArg, **kwargs: OpArg) -> tuple[Tensor, ...]:
     Returns:
         Tuple of `(eigenvalues, eigenvectors)` tensors.
     """
-    res = get_op("Eigh")()(
-        *[a._tensor if isinstance(a, Tensor) else a for a in args], **kwargs
+    res = dispatch_multi_op(
+        "Eigh", *[a._tensor if isinstance(a, Tensor) else a for a in args], **kwargs
     )
     return _wrap_tuple(res)
 
@@ -908,10 +1012,10 @@ def einsum(
     Returns:
         Tensor: A new tensor with the einsum operation applied.
     """
+    _ = kwargs
     res = _linalg_einsum.einsum(
         equation,
-        *[a._tensor if isinstance(a, Tensor) else a for a in operands],
-        **kwargs,
+        *[_to_tensor(a) for a in operands],
     )
     return _wrap(res)
 
@@ -939,10 +1043,8 @@ def empty(
     Returns:
         Tensor: A new tensor with the empty operation applied.
     """
-    _ = (dtype, layout, device, pin_memory, memory_format)
-    res = _ops.empty(
-        *[a._tensor if isinstance(a, Tensor) else a for a in size], **kwargs
-    )
+    _ = (layout, device, pin_memory, memory_format, kwargs)
+    res = _ops.empty(_resolve_shape(size), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
@@ -1097,8 +1199,8 @@ def eye(
     Returns:
         Tensor: A new tensor with the eye operation applied.
     """
-    _ = (m, out, dtype, layout, device, requires_grad)
-    res = _ops.eye(n, **kwargs)
+    _ = (out, layout, device, requires_grad, kwargs)
+    res = _ops.eye(n, m=m, dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
@@ -1134,9 +1236,9 @@ def flatten(input: Tensor, start_dim: int = 0, end_dim: int = -1) -> Tensor:
 
 def float_power(
     input: TensorLike,
-    exponent: TensorLike = None,
+    exponent: TensorLike | None = None,
     *,
-    other: TensorLike = None,
+    other: TensorLike | None = None,
     out: Tensor | None = None,
 ) -> Tensor:
     """Applies the float_power operation element-wise.
@@ -1238,7 +1340,7 @@ def fmod(input: TensorLike, other: TensorLike, *, out: Tensor | None = None) -> 
 
 
 def frexp(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     *,
     out: tuple[Tensor, ...] | None = None,
     **kwargs: OpArg,
@@ -1254,7 +1356,7 @@ def frexp(
         Decomposed `(mantissa, exponent)` tensors.
     """
     _ = out
-    res = _ops.frexp(_to_tensor(input), **kwargs)
+    res = dispatch_multi_op("Frexp", _to_tensor(input), **kwargs)
     return _wrap_tuple(res)
 
 
@@ -1284,15 +1386,17 @@ def full(
     Returns:
         Tensor: A new tensor with the full operation applied.
     """
-    _ = (out, layout, device, requires_grad)
-    if dtype is not None:
-        kwargs["dtype"] = dtype
-    res = _ops.full(size, fill_value, **kwargs)
+    _ = (out, layout, device, requires_grad, kwargs)
+    res = _ops.full(
+        _resolve_shape((size,)),
+        _coerce_number(fill_value),
+        dtype=_resolve_dtype(dtype),
+    )
     return _wrap(res)
 
 
 def full_like(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     fill_value: OpArg = 0.0,
     *,
     memory_format: OpArg = None,
@@ -1319,8 +1423,12 @@ def full_like(
     Returns:
         Tensor: A new tensor with the full_like operation applied.
     """
-    _ = (memory_format, dtype, layout, device, pin_memory, requires_grad)
-    res = _ops.full_like(_to_tensor(input), fill_value, **kwargs)
+    _ = (memory_format, layout, device, pin_memory, requires_grad, kwargs)
+    res = _ops.full_like(
+        _to_tensor(input),
+        _coerce_number(fill_value),
+        dtype=_resolve_dtype(dtype),
+    )
     return _wrap(res)
 
 
@@ -1348,8 +1456,10 @@ def gather(
     """
     _ = (sparse_grad, out)
     t = input._tensor if isinstance(input, Tensor) else input
-    if dim is not None:
-        kwargs["axis"] = dim
+    axis_arg = kwargs.pop("axis", None)
+    eff_dim = dim if dim is not None else axis_arg
+    if eff_dim is not None:
+        kwargs["dim"] = eff_dim
     if index is not None:
         kwargs["index"] = (
             index._tensor if isinstance(index, Tensor) else _to_tensor(index)
@@ -1374,8 +1484,8 @@ def gather_nd(*args: OpArg, **kwargs: OpArg) -> Tensor:
 
 
 def gcd(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1435,9 +1545,9 @@ def greater_equal(
 
 def heaviside(
     input: TensorLike,
-    values: TensorLike = None,
+    values: TensorLike | None = None,
     *,
-    other: TensorLike = None,
+    other: TensorLike | None = None,
     out: Tensor | None = None,
 ) -> Tensor:
     """Applies the heaviside operation element-wise.
@@ -1483,9 +1593,8 @@ def identity(*args: OpArg, **kwargs: OpArg) -> Tensor:
     Returns:
         Tensor: A new tensor with the identity operation applied.
     """
-    res = _ops.identity(
-        *[a._tensor if isinstance(a, Tensor) else a for a in args], **kwargs
-    )
+    _ = kwargs
+    res = _ops.identity(_coerce_dim(args[0] if len(args) >= 1 else 0))
     return _wrap(res)
 
 
@@ -1611,8 +1720,8 @@ def isnan(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
 
 
 def lcm(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1743,8 +1852,13 @@ def linspace(
     Returns:
         Tensor: A new tensor with the linspace operation applied.
     """
-    _ = (out, dtype, layout, device, requires_grad)
-    res = _ops.linspace(start, end, steps, **kwargs)
+    _ = (out, layout, device, requires_grad, kwargs)
+    res = _ops.linspace(
+        _coerce_number(start),
+        _coerce_number(end),
+        steps,
+        dtype=_resolve_dtype(dtype),
+    )
     return _wrap(res)
 
 
@@ -1849,8 +1963,8 @@ def logaddexp2(
 
 
 def logical_and(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1873,7 +1987,7 @@ def logical_and(
 
 
 def logical_not(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     *,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1894,8 +2008,8 @@ def logical_not(
 
 
 def logical_or(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1918,8 +2032,8 @@ def logical_or(
 
 
 def logical_xor(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *args: OpArg,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1973,8 +2087,8 @@ def logsumexp(
 
 
 def matmul(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -1991,23 +2105,24 @@ def matmul(
         Tensor: A new tensor with the matmul operation applied.
     """
     _ = out
-    if not kwargs and (
-        (isinstance(input, Tensor) and input.requires_grad)
-        or (isinstance(other, Tensor) and other.requires_grad)
+    if (
+        not kwargs
+        and input is not None
+        and other is not None
+        and (
+            (isinstance(input, Tensor) and input.requires_grad)
+            or (isinstance(other, Tensor) and other.requires_grad)
+        )
     ):
         from .autograd.math_ops import MatmulBackward
 
         return MatmulBackward.apply(input, other)
-    res = _ops.matmul(
-        input._tensor if isinstance(input, Tensor) else input,
-        other._tensor if isinstance(other, Tensor) else other,
-        **kwargs,
-    )
+    res = _ops.matmul(_to_tensor(input), _to_tensor(other))
     return _wrap(res)
 
 
 def matrix_power(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     n: int = 1,
     *,
     out: Tensor | None = None,
@@ -2132,9 +2247,11 @@ def meshgrid(
     Returns:
         Grid coordinate tensors.
     """
-    kwargs["indexing"] = indexing if indexing is not None else "ij"
+    _ = kwargs
+    idx_mode = indexing if indexing is not None else "ij"
     res = _shape_pad_and_tile.meshgrid(
-        *[a._tensor if isinstance(a, Tensor) else a for a in tensors], **kwargs
+        *[_to_tensor(a) for a in tensors],
+        indexing=idx_mode,
     )
     return _wrap_tuple(res)
 
@@ -2209,7 +2326,7 @@ def mod(input: TensorLike, other: TensorLike, *, out: Tensor | None = None) -> T
 
 
 def moveaxis(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     source: OpArg = 0,
     destination: OpArg = 0,
     **kwargs: OpArg,
@@ -2366,17 +2483,13 @@ def ones(
     Returns:
         Tensor: A new tensor with the ones operation applied.
     """
-    _ = (layout, device, pin_memory)
-    if dtype is not None:
-        kwargs["dtype"] = dtype
-    res = _ops.ones(
-        *[a._tensor if isinstance(a, Tensor) else a for a in size], **kwargs
-    )
+    _ = (layout, device, pin_memory, kwargs)
+    res = _ops.ones(_resolve_shape(size), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
 def ones_like(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     *,
     memory_format: OpArg = None,
     dtype: DTypeLike = None,
@@ -2401,16 +2514,16 @@ def ones_like(
     Returns:
         Tensor: A new tensor with the ones_like operation applied.
     """
-    _ = (memory_format, dtype, layout, device, pin_memory, requires_grad)
-    res = _ops.ones_like(_to_tensor(input), **kwargs)
+    _ = (memory_format, layout, device, pin_memory, requires_grad, kwargs)
+    res = _ops.ones_like(_to_tensor(input), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
 def outer(
     input: TensorLike,
-    vec2: TensorLike = None,
+    vec2: TensorLike | None = None,
     *,
-    other: TensorLike = None,
+    other: TensorLike | None = None,
     out: Tensor | None = None,
 ) -> Tensor:
     """Applies the outer operation element-wise.
@@ -2541,7 +2654,7 @@ def prod(
 
 
 def qr(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     some: bool = True,
     *,
     out: tuple[Tensor, ...] | None = None,
@@ -2559,7 +2672,7 @@ def qr(
         Tuple of `(Q, R)` tensors.
     """
     _ = (some, out)
-    res = get_op("Qr")()(_to_tensor(input), **kwargs)
+    res = dispatch_multi_op("Qr", _to_tensor(input), **kwargs)
     return _wrap_tuple(res)
 
 
@@ -2688,7 +2801,7 @@ def right_shift(*args: OpArg, **kwargs: OpArg) -> Tensor:
 
 
 def roll(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     shifts: OpArg = None,
     dims: OpArg = None,
     **kwargs: OpArg,
@@ -2925,7 +3038,7 @@ def split(
         return SplitBackward.apply(tensor, split_size_or_sections, eff_dim)
     t = tensor._tensor if isinstance(tensor, Tensor) else tensor
     kwargs["axis"] = eff_dim
-    res = get_op("Split")()(t, split_size_or_sections, **kwargs)
+    res = dispatch_multi_op("Split", t, split_size_or_sections, **kwargs)
     return _wrap_tuple(res)
 
 
@@ -3126,7 +3239,7 @@ def sum(
 
 
 def svd(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     some: bool = True,
     compute_uv: bool = True,
     *,
@@ -3146,12 +3259,12 @@ def svd(
         Tuple of `(U, S, Vh)` tensors.
     """
     _ = (some, compute_uv, out)
-    res = get_op("Svd")()(_to_tensor(input), **kwargs)
+    res = dispatch_multi_op("Svd", _to_tensor(input), **kwargs)
     return _wrap_tuple(res)
 
 
 def swapaxes(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     axis0: int = 0,
     axis1: int = 1,
     **kwargs: OpArg,
@@ -3172,8 +3285,8 @@ def swapaxes(
 
 
 def take(
-    input: TensorLike = None,
-    index: TensorLike = None,
+    input: TensorLike | None = None,
+    index: TensorLike | None = None,
     *,
     out: Tensor | None = None,
     **kwargs: OpArg,
@@ -3229,8 +3342,8 @@ def tanh(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
 
 
 def tensordot(
-    a: TensorLike = None,
-    b: TensorLike = None,
+    a: TensorLike | None = None,
+    b: TensorLike | None = None,
     dims: OpArg = 2,
     *,
     out: Tensor | None = None,
@@ -3249,13 +3362,17 @@ def tensordot(
         Tensor: A new tensor with the tensordot operation applied.
     """
     _ = out
-    kwargs.setdefault("axes", dims)
-    res = _linalg_einsum.tensordot(_to_tensor(a), _to_tensor(b), **kwargs)
+    raw_axes = kwargs.get("axes", dims)
+    res = _linalg_einsum.tensordot(
+        _to_tensor(a),
+        _to_tensor(b),
+        axes=_resolve_tensordot_axes(raw_axes),
+    )
     return _wrap(res)
 
 
 def tile(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     dims: OpArg = (),
     **kwargs: OpArg,
 ) -> Tensor:
@@ -3313,7 +3430,7 @@ def transpose(
 
 
 def tril(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     diagonal: int = 0,
     *,
     out: Tensor | None = None,
@@ -3330,13 +3447,13 @@ def tril(
     Returns:
         Tensor: A new tensor with the tril operation applied.
     """
-    _ = (diagonal, out)
-    res = _shape_pad_and_tile.tril(_to_tensor(input), **kwargs)
+    _ = (out, kwargs)
+    res = _shape_pad_and_tile.tril(_to_tensor(input), diagonal=diagonal)
     return _wrap(res)
 
 
 def triu(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     diagonal: int = 0,
     *,
     out: Tensor | None = None,
@@ -3353,8 +3470,8 @@ def triu(
     Returns:
         Tensor: A new tensor with the triu operation applied.
     """
-    _ = (diagonal, out)
-    res = _shape_pad_and_tile.triu(_to_tensor(input), **kwargs)
+    _ = (out, kwargs)
+    res = _shape_pad_and_tile.triu(_to_tensor(input), diagonal=diagonal)
     return _wrap(res)
 
 
@@ -3408,9 +3525,13 @@ def unstack(*args: OpArg, **kwargs: OpArg) -> list[Tensor]:
     Returns:
         List of unstacked tensors.
     """
-    res = _ops.unstack(
-        *[a._tensor if isinstance(a, Tensor) else a for a in args], **kwargs
+    operand = _to_tensor(args[0] if len(args) >= 1 else None)
+    axis_raw = (
+        kwargs["axis"]
+        if "axis" in kwargs
+        else (kwargs["dim"] if "dim" in kwargs else (args[1] if len(args) >= 2 else 0))
     )
+    res = _ops.unstack(operand, axis=_coerce_dim(axis_raw))
     return _wrap_list(res)
 
 
@@ -3515,13 +3636,11 @@ def where(
             input if isinstance(input, (Tensor, int, float, bool)) else Tensor(input),
             other if isinstance(other, (Tensor, int, float, bool)) else Tensor(other),
         )
-    raw_args = [a for a in (condition, input, other) if a is not None]
+    _ = kwargs
     res = _shape_indexing.where(
-        *[
-            _to_tensor(a) if isinstance(a, (Tensor, int, float, bool)) else a
-            for a in raw_args
-        ],
-        **kwargs,
+        _to_tensor(condition),
+        _to_tensor(input),
+        _to_tensor(other),
     )
     return _wrap(res)
 
@@ -3547,17 +3666,13 @@ def zeros(
     Returns:
         Tensor: A new tensor with the zeros operation applied.
     """
-    _ = (layout, device, pin_memory)
-    if dtype is not None:
-        kwargs["dtype"] = dtype
-    res = _ops.zeros(
-        *[a._tensor if isinstance(a, Tensor) else a for a in size], **kwargs
-    )
+    _ = (layout, device, pin_memory, kwargs)
+    res = _ops.zeros(_resolve_shape(size), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
 def zeros_like(
-    input: TensorLike = None,
+    input: TensorLike | None = None,
     *,
     memory_format: OpArg = None,
     dtype: DTypeLike = None,
@@ -3582,8 +3697,8 @@ def zeros_like(
     Returns:
         Tensor: A new tensor with the zeros_like operation applied.
     """
-    _ = (memory_format, dtype, layout, device, pin_memory, requires_grad)
-    res = _ops.zeros_like(_to_tensor(input), **kwargs)
+    _ = (memory_format, layout, device, pin_memory, requires_grad, kwargs)
+    res = _ops.zeros_like(_to_tensor(input), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
 
@@ -3678,11 +3793,11 @@ def true_divide(
 
 
 def xlogy(
-    input: TensorLike = None,
-    other: TensorLike = None,
+    input: TensorLike | None = None,
+    other: TensorLike | None = None,
     *,
-    x: TensorLike = None,
-    y: TensorLike = None,
+    x: TensorLike | None = None,
+    y: TensorLike | None = None,
     out: Tensor | None = None,
     **kwargs: OpArg,
 ) -> Tensor:
@@ -3756,23 +3871,29 @@ def nan_to_num(
         Sanitized tensor with finite values.
     """
     _ = (out, kwargs)
-    res = _to_tensor(input)
+    res: _SwitcherooTensor = _to_tensor(input)
     if nan is not None:
-        res = _shape_indexing.where(_ops.isnan(res), _to_tensor(nan), res)
+        res = _wrap(
+            _shape_indexing.where(_ops.isnan(res), _to_tensor(nan), res)
+        )._tensor
 
     pos_replacement = 3.402823466e38 if posinf is None else posinf
-    res = _shape_indexing.where(
-        _ops.logical_and(_ops.isinf(res), res > 0),
-        _to_tensor(pos_replacement),
-        res,
-    )
+    res = _wrap(
+        _shape_indexing.where(
+            _ops.logical_and(_ops.isinf(res), res > 0),
+            _to_tensor(pos_replacement),
+            res,
+        )
+    )._tensor
 
     neg_replacement = -3.402823466e38 if neginf is None else neginf
-    res = _shape_indexing.where(
-        _ops.logical_and(_ops.isinf(res), res < 0),
-        _to_tensor(neg_replacement),
-        res,
-    )
+    res = _wrap(
+        _shape_indexing.where(
+            _ops.logical_and(_ops.isinf(res), res < 0),
+            _to_tensor(neg_replacement),
+            res,
+        )
+    )._tensor
 
     return _wrap(res)
 
@@ -3816,11 +3937,8 @@ def rand(
     Returns:
         Uniform random tensor.
     """
-    _ = (dtype, layout, device, pin_memory)
-    resolved = (
-        size[0] if len(size) == 1 and isinstance(size[0], (tuple, list)) else size
-    )
-    return _wrap(_creation.rand(*resolved, **kwargs))
+    _ = (layout, device, pin_memory, kwargs)
+    return _wrap(_creation.rand(*_resolve_shape(size), dtype=_resolve_dtype(dtype)))
 
 
 def randn(
@@ -3844,11 +3962,8 @@ def randn(
     Returns:
         Standard normal random tensor.
     """
-    _ = (dtype, layout, device, pin_memory)
-    resolved = (
-        size[0] if len(size) == 1 and isinstance(size[0], (tuple, list)) else size
-    )
-    return _wrap(_creation.randn(*resolved, **kwargs))
+    _ = (layout, device, pin_memory, kwargs)
+    return _wrap(_creation.randn(*_resolve_shape(size), dtype=_resolve_dtype(dtype)))
 
 
 def randint(
@@ -3877,7 +3992,7 @@ def randint(
     Returns:
         Random integer tensor.
     """
-    _ = (dtype, layout, device, pin_memory)
+    _ = (layout, device, pin_memory, kwargs)
     resolved_size: Sequence[int]
     resolved_low: int = low
     resolved_high: int
@@ -3899,7 +4014,12 @@ def randint(
             resolved_high = low
             resolved_low = 0
     return _wrap(
-        _creation.randint(resolved_low, resolved_high, resolved_size, **kwargs)
+        _creation.randint(
+            resolved_low,
+            resolved_high,
+            resolved_size,
+            dtype=_resolve_dtype(dtype),
+        )
     )
 
 

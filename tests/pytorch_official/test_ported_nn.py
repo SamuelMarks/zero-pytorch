@@ -368,7 +368,8 @@ def test_module_containers_complete() -> None:
         assert len(ml) == 3
         assert ml[1] is m3
         ml[1] = m2
-        assert ml[1] is m2
+        m_at_1: nn.Module = ml[1]
+        assert m_at_1 is m2
         sliced_ml = ml[0:2]
         assert isinstance(sliced_ml, nn.ModuleList) and len(sliced_ml) == 2
         popped = ml.pop()
@@ -431,7 +432,8 @@ def test_module_containers_complete() -> None:
         assert list(seq) == [m1, m2, m3]
         assert seq[0] is m1
         seq[0] = m3
-        assert seq[0] is m3
+        s_at_0: nn.Module = seq[0]
+        assert s_at_0 is m3
         seq_slice = seq[0:2]
         assert isinstance(seq_slice, nn.Sequential) and len(seq_slice) == 2
         del seq[1:3]

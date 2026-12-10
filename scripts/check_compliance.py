@@ -1,8 +1,7 @@
-"""Validates zero_torch API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.5."""
+"""Validates zero_torch API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.9."""
 
 from __future__ import annotations
 
-import importlib
 import inspect
 import json
 import os
@@ -10,9 +9,68 @@ import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from types import FunctionType, MethodType, ModuleType
+from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType
+from typing import TYPE_CHECKING, Union
+
+from ml_ecosystem_snapshots import (
+    SnapshotNotFoundFault,
+    Valid,
+    prove_envelope_valid,
+    upgrade_to_hydrated,
+)
+from ml_switcheroo_ir import Err, Ok, Result
 
 import zero_torch
+import zero_torch.autograd as zt_autograd
+import zero_torch.distributed as zt_distributed
+import zero_torch.distributions as zt_distributions
+import zero_torch.fft as zt_fft
+import zero_torch.linalg as zt_linalg
+import zero_torch.nn as zt_nn
+import zero_torch.nn.functional as zt_nn_functional
+import zero_torch.nn.init as zt_nn_init
+import zero_torch.ops as zt_ops
+import zero_torch.ops.aten as zt_ops_aten
+import zero_torch.optim as zt_optim
+import zero_torch.optim.lr_scheduler as zt_lr_scheduler
+import zero_torch.sparse as zt_sparse
+import zero_torch.special as zt_special
+import zero_torch.utils as zt_utils
+import zero_torch.utils.data as zt_utils_data
+
+_ZERO_TORCH_MODULES: dict[str, ModuleType] = {
+    "zero_torch": zero_torch,
+    "zero_torch.autograd": zt_autograd,
+    "zero_torch.distributed": zt_distributed,
+    "zero_torch.distributions": zt_distributions,
+    "zero_torch.fft": zt_fft,
+    "zero_torch.linalg": zt_linalg,
+    "zero_torch.nn": zt_nn,
+    "zero_torch.nn.functional": zt_nn_functional,
+    "zero_torch.nn.init": zt_nn_init,
+    "zero_torch.ops": zt_ops,
+    "zero_torch.ops.aten": zt_ops_aten,
+    "zero_torch.optim": zt_optim,
+    "zero_torch.optim.lr_scheduler": zt_lr_scheduler,
+    "zero_torch.sparse": zt_sparse,
+    "zero_torch.special": zt_special,
+    "zero_torch.utils": zt_utils,
+    "zero_torch.utils.data": zt_utils_data,
+}
+
+if TYPE_CHECKING:
+    from typing import TypeAlias
+
+ResolvedCallable: TypeAlias = Union[
+    type, FunctionType, MethodType, BuiltinFunctionType, Callable[[], None]
+]
+ResolvedSymbol: TypeAlias = Union[ResolvedCallable, ModuleType, int, str, None]
+SymbolResolverFn: TypeAlias = Callable[[str], tuple[bool, ResolvedSymbol]]
+SignatureFn: TypeAlias = Callable[[ResolvedCallable], inspect.Signature]
+SnapshotResolverResult: TypeAlias = Union[str, Result[SnapshotNotFoundFault, str]]
+SnapshotResolverFn: TypeAlias = Callable[[str], SnapshotResolverResult]
+
+TORCH_SNAPSHOT_FILENAME = "torch_v2.15.0_cpu.json"
 
 _SNAPSHOT_HELPER_EXCLUSIONS: set[str] = {
     "Any",
@@ -59,10 +117,8 @@ def parse_todo_plan_unchecked(todo_plan_path: Path | None = None) -> set[str]:
     return unchecked
 
 
-def _resolve_target_symbol(
-    api_path: str,
-) -> tuple[bool, type | FunctionType | MethodType | ModuleType | None]:
-    """Resolves a canonical `torch.*` API path against `zero_torch` without `getattr`.
+def _resolve_target_symbol(api_path: str) -> tuple[bool, ResolvedSymbol]:
+    """Resolves a canonical `torch.*` API path against `zero_torch` without `getattr` or `vars`.
 
     Args:
         api_path: Canonical `torch.*` dotted API path.
@@ -74,48 +130,34 @@ def _resolve_target_symbol(
     sym_name = parts[-1]
     if len(parts) == 3 and parts[1] == "Tensor":
         for cls in inspect.getmro(zero_torch.Tensor):
-            cls_members: dict[
-                str, type | FunctionType | MethodType | ModuleType | None
-            ] = dict(inspect.getmembers(cls))
+            cls_members: dict[str, ResolvedSymbol] = dict(inspect.getmembers(cls))
             if sym_name in cls_members:
                 return True, cls_members[sym_name]
         return False, None
 
     mod_name = ".".join(["zero_torch"] + parts[1:-1])
-    try:
-        mod = importlib.import_module(mod_name)
-    except ImportError:
+    mod = _ZERO_TORCH_MODULES.get(mod_name)
+    if mod is None:
         return False, None
 
-    mod_vars: dict[str, type | FunctionType | MethodType | ModuleType | None] = vars(
-        mod
-    )
+    mod_vars: dict[str, ResolvedSymbol] = dict(inspect.getmembers(mod))
     if sym_name in mod_vars:
         return True, mod_vars[sym_name]
     return False, None
 
 
-def verify_ecosystem_snapshot(
-    todo_plan_path: Path | None = None,
+def _resolve_snapshot_file(
     home_dir: Path | None = None,
-    resolver_fn: Callable[[str], str] | None = None,
-) -> list[str]:
-    """Verifies that `zero_torch` implements the `ml-ecosystem-snapshots` v0.0.5 specification.
-
-    Validates module hierarchy, classes, class fields (`__constants__`, etc.), functions,
-    methods (`torch.Tensor.*`), parameter names/defaults, and docstrings across all 8
-    categories (`activation`, `array`, `dataloader`, `initializer`, `layer`, `loss`,
-    `optimizer`, `scheduler`). Additional functions/classes/parameters in `zero_torch`
-    beyond the snapshot are permitted. Endpoints or signature/field refinements still
-    marked `- [ ]` in `TODO_PLAN.md` are tracked as planned work until checked off.
+    resolver_fn: SnapshotResolverFn | None = None,
+) -> Path | None:
+    """Resolves the path to `torch_v2.15.0_cpu.json` via local cache or `resolve_snapshot_path`.
 
     Args:
-        todo_plan_path: Optional path to `TODO_PLAN.md`.
         home_dir: Optional override for user home directory path.
-        resolver_fn: Optional override for `resolve_snapshot_path`.
+        resolver_fn: Optional override returning either a path string or `Result[SnapshotNotFoundFault, str]`.
 
     Returns:
-        List of missing or non-conformant API descriptions, or an empty list if conformant.
+        Existing `Path` to the snapshot file if available, otherwise `None`.
     """
     base_home = Path.home() if home_dir is None else home_dir
     cache_path = (
@@ -123,26 +165,67 @@ def verify_ecosystem_snapshot(
         / ".cache"
         / "ml_ecosystem_snapshots"
         / "snapshots"
-        / "torch_v2.14.1_cpu.json"
+        / TORCH_SNAPSHOT_FILENAME
     )
-    if not cache_path.exists():
-        try:
-            if resolver_fn is not None:
-                resolved = Path(resolver_fn("torch_v2.14.1_cpu"))
-            else:
-                from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
+    if cache_path.exists():
+        return cache_path
+    try:
+        if resolver_fn is not None:
+            raw_res = resolver_fn(TORCH_SNAPSHOT_FILENAME)
+        else:
+            from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 
-                resolved = Path(resolve_snapshot_path("torch_v2.14.1_cpu"))
-            if resolved.exists():
-                cache_path = resolved
-        except ImportError:
-            cache_path = cache_path
-    if not cache_path.exists():
+            raw_res = resolve_snapshot_path(TORCH_SNAPSHOT_FILENAME)
+        if isinstance(raw_res, Err):
+            return None
+        resolved_str = raw_res.value if isinstance(raw_res, Ok) else raw_res
+        resolved = Path(resolved_str)
+        if resolved.exists():
+            return resolved
+    except ImportError:
+        return None
+    return None
+
+
+def verify_ecosystem_snapshot(
+    todo_plan_path: Path | None = None,
+    home_dir: Path | None = None,
+    resolver_fn: SnapshotResolverFn | None = None,
+    symbol_resolver_fn: SymbolResolverFn = _resolve_target_symbol,
+    signature_fn: SignatureFn = inspect.signature,
+) -> list[str]:
+    """Verifies that `zero_torch` implements the `ml-ecosystem-snapshots` v0.0.9 specification.
+
+    Validates envelope & GhostRef hydration via `ProvenSnapshot[EnvelopeAndHydratedPhase]`
+    when an envelope is present, and verifies module hierarchy, classes, class fields
+    (`__constants__`, etc.), functions, methods (`torch.Tensor.*`), parameter names, and
+    docstrings across all 8 categories (`activation`, `array`, `dataloader`, `initializer`,
+    `layer`, `loss`, `optimizer`, `scheduler`).
+
+    Args:
+        todo_plan_path: Optional path to `TODO_PLAN.md`.
+        home_dir: Optional override for user home directory path.
+        resolver_fn: Optional override for `resolve_snapshot_path`.
+        symbol_resolver_fn: Symbol lookup function (defaults to `_resolve_target_symbol`).
+        signature_fn: Callable signature inspector (defaults to `inspect.signature`).
+
+    Returns:
+        List of missing or non-conformant API descriptions, or an empty list if conformant.
+    """
+    snap_path = _resolve_snapshot_file(home_dir=home_dir, resolver_fn=resolver_fn)
+    if snap_path is None:
         return []
 
-    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    raw = json.loads(snap_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return []
+
+    env_val = prove_envelope_valid(raw)
+    if isinstance(env_val, Valid):
+        hyd_val = upgrade_to_hydrated(env_val.value)
+        if isinstance(hyd_val, Valid):
+            raw = hyd_val.value.to_wire_dict()
+
     categories = raw.get("categories")
     if not isinstance(categories, dict):
         return []
@@ -169,7 +252,6 @@ def verify_ecosystem_snapshot(
             api_path = item.get("api_path")
             name = item.get("name")
             if not isinstance(api_path, str) or not isinstance(name, str):
-                api_path = None
                 continue
             parts = api_path.split(".")
             sym_name = parts[-1]
@@ -177,17 +259,18 @@ def verify_ecosystem_snapshot(
                 name in _SNAPSHOT_HELPER_EXCLUSIONS
                 or sym_name in _SNAPSHOT_HELPER_EXCLUSIONS
             ):
-                sym_name = ""
                 continue
             if api_path in unchecked:
                 continue
 
-            exists, sym_obj = _resolve_target_symbol(api_path)
+            exists, sym_obj = symbol_resolver_fn(api_path)
             if not exists:
                 missing.append(api_path)
                 continue
 
-            if sym_obj is not None and callable(sym_obj):
+            if isinstance(
+                sym_obj, (type, FunctionType, MethodType, BuiltinFunctionType)
+            ):
                 doc = inspect.getdoc(sym_obj)
                 if not doc and item.get("docstring"):
                     missing.append(f"{api_path}: missing docstring")
@@ -195,7 +278,7 @@ def verify_ecosystem_snapshot(
                 raw_params = item.get("params")
                 if isinstance(raw_params, list):
                     try:
-                        sig = inspect.signature(sym_obj)
+                        sig = signature_fn(sym_obj)
                         actual_params = {
                             p.name: p
                             for p in sig.parameters.values()
@@ -252,7 +335,7 @@ def verify_ecosystem_snapshot(
 
 
 def main(snapshot_missing_override: list[str] | None = None) -> None:
-    """Checks API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.5.
+    """Checks API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.9.
 
     Args:
         snapshot_missing_override: Optional override list for snapshot missing APIs.
@@ -300,14 +383,13 @@ def main(snapshot_missing_override: list[str] | None = None) -> None:
     for mod_name, funcs in modules.items():
         if not funcs:
             continue
-        try:
-            mod = importlib.import_module(mod_name)
-        except ImportError:
+        mod = _ZERO_TORCH_MODULES.get(mod_name)
+        if mod is None:
             missing.extend([f"{mod_name}.{f}" for f in funcs])
             total += len(funcs)
             continue
 
-        mod_vars = vars(mod)
+        mod_vars = dict(inspect.getmembers(mod))
         for f_name in funcs:
             total += 1
             if f_name in mod_vars:

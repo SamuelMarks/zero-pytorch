@@ -8,13 +8,14 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar, overload
 
 from ml_switcheroo_compiler.core.config import config
+from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import (
     Tensor as SwitcherooTensor,
 )
 from ml_switcheroo_compiler.core.tensor import (
     TensorConfig,
 )
-from ml_switcheroo_compiler.ir.core import LogicalNode
+from ml_switcheroo_ir import LogicalNode
 
 from zero_torch._types import (
     DTypeLike,
@@ -141,6 +142,7 @@ class Parameter(Tensor):
         self,
     ) -> (
         SwitcherooTensor
+        | OpValue
         | ProxyTensor
         | _ArrayDataProtocol
         | list[Scalar]

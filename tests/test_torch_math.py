@@ -135,7 +135,7 @@ def test_torch_math_tracing() -> None:
         assert (t1 / t1).shape == (1, 2)
         assert (t1 @ t2).shape == (1, 1)
         graph = _tracer.stop_tracing()
-        assert len(graph.nodes) >= 4
+        assert graph is not None and len(graph.nodes) >= 4
     finally:
         config.eager_mode = prev
 

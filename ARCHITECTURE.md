@@ -58,15 +58,16 @@ graph TD
     ZZ -.->|Tests| ZJ
 ```
 
-### 1. `ml-switcheroo-ir` (Tier 1)
-The universal, canonical dialect. Defines `LogicalNode` and `LogicalGraph`. Contains the schema validator enforcing ONNX spec compliance without requiring the heavy `onnx` pip package.
+### 1. `ml-switcheroo-ir` (Tier 1 — `v0.0.9`)
+The universal, canonical dialect. Defines `LogicalNode`, `LogicalGraph`, `FrozenLogicalGraph`, covariant cumulative `ProvenGraph` phantom proofs, closed `IrDomainError` ADTs, and GHC Core-inspired typeclass witness dictionaries (`Eq`, `HashableWitness`, `Pretty`, `Semigroup`, `Monoid`, `Endo`, `Codec`, `Result`, `Validation`, `NonEmpty`).
 
-### 2. `ml-switcheroo-compiler` (Tier 2)
+### 2. `ml-switcheroo-compiler` (Tier 2 — `v0.0.4`)
 The computational heart. Implements:
-* **TracerTape**: Uses `threading.local` for concurrent, thread-safe AOT tracing.
+* **Algebraic Dialect Contracts (`FrontendDialectContract`, `CheckedIso`)**: Verifies round-trip isomorphism laws across tensors, dtypes, devices, PRNG state, and functionalized stateful OOP `nn.Module` instances (`SpatialLayout.NCHW`, `StateParadigm.STATEFUL_OOP`).
+* **TracerTape**: Uses context-isolated tracing state for concurrent, thread-safe AOT tracing.
 * **ProxyTensors**: Overloads Python math dunders to capture eager operations.
-* **AD Engine (`compiler.grad`)**: Reverse-mode automatic differentiation, topological sorting, gradient accumulation, and exact mathematical VJPs.
-* **Optimizations**: Static Shape Inference (matching Numpy broadcast logic), Dead Code Elimination (DCE), and Common Subexpression Elimination (CSE).
+* **AD Engine (`compiler.grad`)**: Reverse-mode automatic differentiation, topological sorting, monoidal gradient accumulation, and exact mathematical VJPs.
+* **Optimizations**: Static Shape Inference (matching Numpy broadcast logic), Dead Code Elimination (DCE), and Common Subexpression Elimination (CSE) via `ACYCLIC_CANONICAL_OPTIMIZE_PIPELINE`.
 
 ### 3. Frontends (`zero-*`) (Tiers 3 & 4)
 * **`zero-jax`**: Mimics the JAX API (`jnp`, `lax`, `jit`, `grad`, `vmap`). Uses Pytree flattening to route state safely into the compiler tape.

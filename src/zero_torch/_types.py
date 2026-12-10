@@ -22,9 +22,7 @@ Scalar: TypeAlias = Union[int, float, bool, complex]
 NestedSequence: TypeAlias = Sequence["Scalar | NestedSequence"]
 NestedList: TypeAlias = list["Scalar | NestedList"]
 TensorOrScalar: TypeAlias = "Tensor | _SwitcherooTensor | ProxyTensor | Scalar"
-TensorLike: TypeAlias = (
-    "Tensor | _SwitcherooTensor | ProxyTensor | Scalar | NestedSequence"
-)
+TensorLike: TypeAlias = "Tensor | _SwitcherooTensor | ProxyTensor | Scalar | Sequence[Tensor] | NestedSequence"
 ShapeLike: TypeAlias = Union[int, tuple[int, ...], list[int]]
 ShapeArg: TypeAlias = Union[int, tuple[int, ...], list[int], Sequence[int]]
 DimArg: TypeAlias = Union[int, tuple[int, ...], list[int], Sequence[int], None]
@@ -71,7 +69,7 @@ PaddingArg2d: TypeAlias = Union[int, tuple[int, int], str]
 PaddingArg3d: TypeAlias = Union[int, tuple[int, int, int], str]
 PaddingArgNd: TypeAlias = Union[int, tuple[int, ...], list[int], str]
 
-OpArg: TypeAlias = "Tensor | _SwitcherooTensor | ProxyTensor | Scalar | NestedSequence | DType | Device | str | SliceIndexType | EllipsisType | None"
+OpArg: TypeAlias = "Tensor | _SwitcherooTensor | ProxyTensor | Scalar | Sequence[Tensor] | NestedSequence | DType | Device | str | SliceIndexType | EllipsisType | None"
 OpReturn: TypeAlias = "Tensor | tuple[Tensor, ...] | list[Tensor]"
 
 

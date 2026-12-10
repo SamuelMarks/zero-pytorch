@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from ml_switcheroo_compiler.core.config import config
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_ir import is_non_bool_int
 
+from zero_torch._algebra.runtime_state import (
+    DeterministicDebugMode,
+    apply_runtime_endo,
+    get_runtime_config,
+    with_default_device,
+    with_default_dtype,
+    with_deterministic_algorithms,
+    with_deterministic_debug_mode,
+    with_num_interop_threads,
+    with_num_threads,
+)
 from zero_torch._types import OpArg
-
-_RUNTIME_STATE: dict[str, int | bool | str | DType] = {
-    "default_device": "cpu",
-    "default_dtype": DType.Float32,
-    "deterministic_debug_mode": "default",
-    "deterministic_algorithms": False,
-    "num_threads": 1,
-    "num_interop_threads": 1,
-    "anomaly_enabled": False,
-}
 
 
 def _get_default_device() -> str:
@@ -24,17 +26,17 @@ def _get_default_device() -> str:
     Returns:
         Default device string (e.g. `'cpu'`).
     """
-    val = _RUNTIME_STATE["default_device"]
-    return str(val)
+    return get_runtime_config().default_device
 
 
 def _set_default_device(device: OpArg) -> None:
-    """Sets the default device string.
+    """Sets the default device string via a pure `Endo[RuntimeConfigRecord]` transition.
 
     Args:
         device: Target device identifier.
     """
-    _RUNTIME_STATE["default_device"] = str(device) if device is not None else "cpu"
+    resolved = str(device) if device is not None else "cpu"
+    apply_runtime_endo(with_default_device(resolved))
 
 
 def _get_default_dtype() -> DType:
@@ -43,26 +45,25 @@ def _get_default_dtype() -> DType:
     Returns:
         Default `DType`.
     """
-    val = _RUNTIME_STATE["default_dtype"]
-    return val if isinstance(val, DType) else DType.Float32
+    return get_runtime_config().default_dtype
 
 
 def _set_default_dtype(d: OpArg) -> None:
-    """Sets the default floating-point `DType`.
+    """Sets the default floating-point `DType` via a pure `Endo[RuntimeConfigRecord]` transition.
 
     Args:
         d: Target `DType` or dtype string.
     """
     if isinstance(d, DType):
-        _RUNTIME_STATE["default_dtype"] = d
+        apply_runtime_endo(with_default_dtype(d))
         config.default_float_dtype = d
     else:
         try:
             dt = DType(str(d))
-            _RUNTIME_STATE["default_dtype"] = dt
+            apply_runtime_endo(with_default_dtype(dt))
             config.default_float_dtype = dt
         except ValueError:
-            _RUNTIME_STATE["default_dtype"] = DType.Float32
+            apply_runtime_endo(with_default_dtype(DType.Float32))
 
 
 def _get_deterministic_debug_mode() -> str:
@@ -71,21 +72,23 @@ def _get_deterministic_debug_mode() -> str:
     Returns:
         Deterministic debug mode string.
     """
-    return str(_RUNTIME_STATE["deterministic_debug_mode"])
+    return get_runtime_config().deterministic_debug_mode
 
 
 def _set_deterministic_debug_mode(debug_mode: OpArg) -> None:
-    """Sets the deterministic debug mode.
+    """Sets the deterministic debug mode via a pure `Endo[RuntimeConfigRecord]` transition.
 
     Args:
         debug_mode: Mode int (`0`, `1`, `2`) or string (`'default'`, `'warn'`, `'error'`).
     """
+    mode: DeterministicDebugMode
     if debug_mode in (1, "warn"):
-        _RUNTIME_STATE["deterministic_debug_mode"] = "warn"
+        mode = "warn"
     elif debug_mode in (2, "error"):
-        _RUNTIME_STATE["deterministic_debug_mode"] = "error"
+        mode = "error"
     else:
-        _RUNTIME_STATE["deterministic_debug_mode"] = "default"
+        mode = "default"
+    apply_runtime_endo(with_deterministic_debug_mode(mode))
 
 
 def _are_deterministic_algorithms_enabled() -> bool:
@@ -94,7 +97,7 @@ def _are_deterministic_algorithms_enabled() -> bool:
     Returns:
         Boolean flag.
     """
-    return bool(_RUNTIME_STATE["deterministic_algorithms"])
+    return get_runtime_config().deterministic_algorithms
 
 
 def _use_deterministic_algorithms(mode: OpArg) -> None:
@@ -103,7 +106,7 @@ def _use_deterministic_algorithms(mode: OpArg) -> None:
     Args:
         mode: Boolean flag.
     """
-    _RUNTIME_STATE["deterministic_algorithms"] = bool(mode)
+    apply_runtime_endo(with_deterministic_algorithms(bool(mode)))
 
 
 def _get_num_threads() -> int:
@@ -112,8 +115,7 @@ def _get_num_threads() -> int:
     Returns:
         Thread count (`>= 1`).
     """
-    val = _RUNTIME_STATE["num_threads"]
-    return int(val) if isinstance(val, int) else 1
+    return get_runtime_config().num_threads
 
 
 def _set_num_threads(num: OpArg) -> None:
@@ -122,7 +124,8 @@ def _set_num_threads(num: OpArg) -> None:
     Args:
         num: Positive integer thread count.
     """
-    _RUNTIME_STATE["num_threads"] = num if isinstance(num, int) and num >= 1 else 1
+    resolved = num if is_non_bool_int(num) and num >= 1 else 1
+    apply_runtime_endo(with_num_threads(resolved))
 
 
 def _get_num_interop_threads() -> int:
@@ -131,8 +134,7 @@ def _get_num_interop_threads() -> int:
     Returns:
         Inter-op thread count (`>= 1`).
     """
-    val = _RUNTIME_STATE["num_interop_threads"]
-    return int(val) if isinstance(val, int) else 1
+    return get_runtime_config().num_interop_threads
 
 
 def _set_num_interop_threads(num: OpArg) -> None:
@@ -141,9 +143,8 @@ def _set_num_interop_threads(num: OpArg) -> None:
     Args:
         num: Positive integer thread count.
     """
-    _RUNTIME_STATE["num_interop_threads"] = (
-        num if isinstance(num, int) and num >= 1 else 1
-    )
+    resolved = num if is_non_bool_int(num) and num >= 1 else 1
+    apply_runtime_endo(with_num_interop_threads(resolved))
 
 
 def _is_anomaly_enabled() -> bool:
@@ -152,4 +153,4 @@ def _is_anomaly_enabled() -> bool:
     Returns:
         Boolean flag.
     """
-    return bool(_RUNTIME_STATE["anomaly_enabled"])
+    return get_runtime_config().anomaly_enabled

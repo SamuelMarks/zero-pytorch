@@ -19,7 +19,7 @@ def test_dataset_base() -> None:
     with pytest.raises(NotImplementedError):
         len(d)
     with pytest.raises(NotImplementedError):
-        d.__getitem__(0)
+        d[0]
 
 
 def test_iterable_dataset_base() -> None:

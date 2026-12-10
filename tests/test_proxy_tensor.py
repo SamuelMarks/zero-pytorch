@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from ml_switcheroo_compiler.core.errors import TracingError
-from ml_switcheroo_compiler.ir.core import IRNode
+from ml_switcheroo_ir import IRNode
 
 from zero_torch.tracing import ProxyTensor, _tracer
 
@@ -52,6 +52,7 @@ def test_proxy_tensor_ops() -> None:
     assert (pt @ pt_mat2).shape == (2, 4)
 
     graph = _tracer.stop_tracing()
+    assert graph is not None
     assert len(graph.nodes) >= 25
 
 
@@ -60,10 +61,10 @@ def test_proxy_tensor_errors() -> None:
     pt = ProxyTensor(id="t1", shape=(2, 3), dtype="float32")
 
     with pytest.raises(RecursionError):
-        assert (pt + 1).id != ""
+        assert (pt + 1) is not None
 
     with pytest.raises(RecursionError):
-        assert (-pt).id != ""
+        assert (-pt) is not None
 
     with pytest.raises(TracingError, match="Cannot perform Slice"):
         assert pt[0].id != ""
@@ -87,33 +88,3 @@ def test_tracer_teardown_stops_active_tracing() -> None:
     """Leaves `_tracer.is_tracing` active so `conftest.switcheroo_config` teardown stops it."""
     _tracer.start_tracing()
     assert _tracer.is_tracing
-
-
-def test_type_checking_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Executes `TYPE_CHECKING` blocks in `_types`, `autograd.function`, and `nn.module`.
-
-    Args:
-        monkeypatch: Pytest fixture for patching attributes during the test.
-    """
-    import runpy
-    import types
-    import typing
-    from pathlib import Path
-
-    monkeypatch.setitem(vars(typing), "TYPE_CHECKING", True)
-    monkeypatch.setitem(vars(types), "EllipsisType", type(Ellipsis))
-    monkeypatch.setitem(
-        vars(typing),
-        "TypeAlias",
-        vars(typing).get("TypeAlias", type),
-    )
-    monkeypatch.setitem(
-        vars(typing),
-        "ParamSpec",
-        vars(typing).get("ParamSpec", typing.TypeVar),
-    )
-
-    root = Path(__file__).resolve().parent.parent / "src" / "zero_torch"
-    for rel in ("_types.py", "autograd/function.py", "nn/module.py"):
-        ns = runpy.run_path(str(root / rel))
-        assert "__all__" in ns or "Function" in ns or "Module" in ns

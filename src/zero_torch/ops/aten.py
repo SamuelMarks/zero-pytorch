@@ -9635,6 +9635,19 @@ def sort(*args: OpArg, **kwargs: OpArg) -> Tensor:
     return _dispatch_aten(*args, **kwargs)
 
 
+def sparse_compressed_tensor(*args: OpArg, **kwargs: OpArg) -> Tensor:
+    """Applies `torch.ops.aten.sparse_compressed_tensor`.
+
+    Args:
+        *args: Positional arguments.
+        **kwargs: Keyword arguments.
+
+    Returns:
+        Result of `torch.ops.aten.sparse_compressed_tensor`.
+    """
+    return _dispatch_aten(*args, **kwargs)
+
+
 def sparse_dim(*args: OpArg, **kwargs: OpArg) -> Tensor:
     """Applies `torch.ops.aten.sparse_dim`.
 
@@ -12670,6 +12683,7 @@ __all__ = [
     "softplus_backward",
     "softshrink",
     "sort",
+    "sparse_compressed_tensor",
     "sparse_dim",
     "sparse_mask",
     "sparse_resize_",

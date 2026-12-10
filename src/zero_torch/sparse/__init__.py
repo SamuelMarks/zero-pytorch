@@ -8,19 +8,22 @@ import ml_switcheroo_compiler as ml_switcheroo
 import ml_switcheroo_compiler.ops.sparse as _ops
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.core.tensor import TensorConfig
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 
 import zero_torch as torch
 from zero_torch._types import DTypeLike, OpArg, Scalar, TensorLike
 from zero_torch.tensor import Tensor, _wrap
 
 
-class SparseProxyData:
+class SparseProxyData(ProxyTensor):
     """Proxy payload representing sparse COO tensor components during graph tracing."""
 
     def __init__(
         self,
         indices: CompilerTensor | None,
         values: CompilerTensor | None,
+        shape: tuple[int, ...],
+        dtype: str,
         kwargs: dict[str, OpArg],
     ) -> None:
         """Initializes SparseProxyData.
@@ -28,12 +31,14 @@ class SparseProxyData:
         Args:
             indices: Compiler tensor of sparse coordinate indices.
             values: Compiler tensor of non-zero values.
+            shape: Dense shape tuple of the sparse tensor.
+            dtype: String name of the sparse tensor data type.
             kwargs: Additional keyword attributes.
         """
+        super().__init__(id="sparse_proxy", shape=shape, dtype=dtype)
         self.indices: CompilerTensor | None = indices
         self.values: CompilerTensor | None = values
         self.kwargs: dict[str, OpArg] = kwargs
-        self.id: str = "sparse_proxy"
 
 
 def sparse_coo_tensor(
@@ -137,7 +142,13 @@ def sparse_coo_tensor(
         dtype=v_tensor.config.dtype,
         device=v_tensor.config.device,
     )
-    proxy = SparseProxyData(indices_t._tensor, v_tensor, dict(kwargs))
+    proxy = SparseProxyData(
+        indices_t._tensor,
+        v_tensor,
+        resolved_size,
+        v_tensor.dtype.value,
+        dict(kwargs),
+    )
     out_t = _wrap(CompilerTensor(data=proxy, config=cfg))
     out_t._is_sparse = True
     out_t._sparse_indices = indices_t

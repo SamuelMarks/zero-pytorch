@@ -1,12 +1,12 @@
 # API Compliance Declaration
 
-This framework is a frontend routing wrapper over the `ml-switcheroo-compiler` backend engine.
-All mathematical and gradient computations evaluate through the central abstract IR.
+This framework is a frontend routing wrapper over the `ml-switcheroo-compiler` (`v0.0.4`) and `ml-switcheroo-ir` (`v0.0.9`) backend engine, validated against `ml-ecosystem-snapshots` (`v0.0.9`, `torch_v2.15.0_cpu.json`).
+All mathematical and gradient computations evaluate through the central abstract IR with an internal Haskell-inspired algebraic spine (`src/zero_torch/_algebra/`).
 
-- **100% Documentation Coverage**: Maintained.
-- **100% Test Coverage**: Maintained, evaluating the compiler backend.
-- **Strong Typing**: Maintained.
-- **No 3rd Party Executable Dependencies**: Maintained (purely defers to `ml-switcheroo-compiler` and standard library types).
+- **100% Documentation Coverage**: Maintained (module, class, function, argument, and return docstrings).
+- **100% Test Coverage**: Maintained (function, line, and branch coverage).
+- **Strong Typing**: Maintained (Haskell-inspired closed ADTs, `NewType` smart constructors, `Result`/`Validation`/`NonEmpty`, `CheckedIso`, `FrontendDialectContract`, `ProvenGraph`, `ProvenSnapshot`, zero `Any`/`object`/`cast`/reflection).
+- **Minimal Runtime Dependencies**: Maintained (strictly `ml-switcheroo-ir` `v0.0.9` and `ml-switcheroo-compiler` `v0.0.4` at runtime).
 
 ## Upstream PyTorch Compliance
 Based on a recent scan of standard torch exports:

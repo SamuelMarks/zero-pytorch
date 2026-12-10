@@ -59,7 +59,7 @@ def test_view_traced_with_id() -> None:
     assert t2.reshape(6).shape == (6,)
     assert t2.squeeze().shape == (2, 3)
     graph = _tracer.stop_tracing()
-    assert len(graph.nodes) >= 3
+    assert graph is not None and len(graph.nodes) >= 3
 
 
 def test_view_inference_mutation_and_tensor_helpers() -> None:

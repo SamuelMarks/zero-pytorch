@@ -8,7 +8,7 @@ from ml_switcheroo_compiler.ops.shape.indexing import where
 import zero_torch
 import zero_torch.nn.functional as F
 from zero_torch._types import DeviceLike, DTypeLike
-from zero_torch.tensor import Tensor, _wrap
+from zero_torch.tensor import Tensor, _to_tensor, _wrap
 
 from .module import Module, Parameter
 
@@ -637,7 +637,9 @@ class Threshold(Module):
             Thresholded tensor.
         """
         assert input._tensor is not None
-        return _wrap(where(input._tensor > self.threshold, input._tensor, self.value))
+        return _wrap(
+            where(input._tensor > self.threshold, input._tensor, _to_tensor(self.value))
+        )
 
 
 class Softmax(Module):

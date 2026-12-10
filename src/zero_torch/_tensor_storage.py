@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from typing import Protocol, runtime_checkable
 
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.shape import OpValue
 
 from zero_torch._types import (
     NestedList,
@@ -110,7 +111,7 @@ class _ContiguousArrayProtocol(Protocol):
 
 
 def _infer_shape_and_dtype(
-    v: OpArg | _ArrayDataProtocol,
+    v: OpArg | OpValue | _ArrayDataProtocol,
 ) -> tuple[tuple[int, ...], str]:
     """Infers the shape tuple and dtype string from an input value.
 
@@ -136,7 +137,7 @@ def _infer_shape_and_dtype(
     return (), "float32"
 
 
-def _flatten_nested(lst: OpArg) -> list[Scalar]:
+def _flatten_nested(lst: OpArg | OpValue) -> list[Scalar]:
     """Flattens a nested list or tuple of scalars into a flat 1D list.
 
     Args:

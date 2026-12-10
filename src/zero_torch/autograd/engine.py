@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import zero_torch
+from zero_torch._algebra.pipeline import (
+    TENSOR_COTANGENT_MONOID,
+    accumulate_nonnull_cotangent,
+)
 from zero_torch.tensor import Tensor
 
 from .function import Function
@@ -111,19 +115,16 @@ def _backward(
         if t.grad_fn is not None:
             node_grads.setdefault(id(t.grad_fn), []).append(g_hooked)
         elif t.requires_grad and (allowed_ids is None or id(t) in allowed_ids):
-            if t.grad is None:
-                t.grad = g_hooked
-            else:
-                t.grad = t.grad + g_hooked
+            t.grad = TENSOR_COTANGENT_MONOID.combine(t.grad, g_hooked)
 
     with set_grad_enabled(create_graph):
         for node in reversed(topo):
             if id(node) not in node_grads:
                 continue
             grads = node_grads[id(node)]
-            g = grads[0]
-            for idx in range(1, len(grads)):
-                g = g + grads[idx]
+            folded_grad = TENSOR_COTANGENT_MONOID.mconcat(grads)
+            assert folded_grad is not None
+            g = folded_grad
 
             for out_t in node.output_tensors:
                 g = _run_tensor_hooks(out_t, g)
@@ -131,10 +132,7 @@ def _backward(
                 if out_t._retains_grad and (
                     allowed_ids is None or id(out_t) in allowed_ids
                 ):
-                    if out_t.grad is None:
-                        out_t.grad = g
-                    else:
-                        out_t.grad = out_t.grad + g
+                    out_t.grad = TENSOR_COTANGENT_MONOID.combine(out_t.grad, g)
 
             raw_res = node(g)
             res_tuple: tuple[Tensor | None, ...] = (
@@ -147,15 +145,13 @@ def _backward(
                     if grad_i is not None:
                         if isinstance(next_fn, Tensor):
                             grad_i = _run_tensor_hooks(next_fn, grad_i)
-                            prev = computed_grads.get(id(next_fn))
-                            computed_grads[id(next_fn)] = (
-                                grad_i if prev is None else prev + grad_i
+                            computed_grads[id(next_fn)] = accumulate_nonnull_cotangent(
+                                computed_grads.get(id(next_fn)), grad_i
                             )
                             if allowed_ids is None or id(next_fn) in allowed_ids:
-                                if next_fn.grad is None:
-                                    next_fn.grad = grad_i
-                                else:
-                                    next_fn.grad = next_fn.grad + grad_i
+                                next_fn.grad = accumulate_nonnull_cotangent(
+                                    next_fn.grad, grad_i
+                                )
                         else:
                             node_grads.setdefault(id(next_fn), []).append(grad_i)
 

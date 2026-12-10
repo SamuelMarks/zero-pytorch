@@ -10,17 +10,23 @@ from builtins import bool as _builtin_bool
 from builtins import float as _builtin_float
 from builtins import int as _builtin_int
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from zero_torch.nn.module import RemovableHandle
 
 from ml_switcheroo_compiler import ops
 from ml_switcheroo_compiler.core.config import config
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import (
     Tensor as _SwitcherooTensor,
 )
 from ml_switcheroo_compiler.core.tensor import (
     TensorConfig as _TensorConfig,
 )
-from ml_switcheroo_compiler.ir.core import IRNode as LogicalNode
+from ml_switcheroo_ir import AttributeValue
+from ml_switcheroo_ir import IRNode as LogicalNode
 
 import zero_torch
 from zero_torch._tensor_storage import (
@@ -57,8 +63,27 @@ from zero_torch._types import (
 from zero_torch.tracing import ProxyTensor, _tracer
 
 
+def _to_constant_attr(val: OpArg | OpValue | _ArrayDataProtocol) -> AttributeValue:
+    """Converts a scalar or nested sequence into a valid `LogicalNode` `AttributeValue`.
+
+    Args:
+        val: Raw constant value or array data payload.
+
+    Returns:
+        Normalized `AttributeValue` accepted by `LogicalNode.attributes`.
+    """
+    if isinstance(val, (bool, int, float, str, bytes)) or val is None:
+        return val
+    if isinstance(val, (list, tuple)):
+        return [
+            elem if isinstance(elem, (bool, int, float)) else float(elem.real)
+            for elem in _flatten_nested(val)
+        ]
+    return str(val)
+
+
 def _to_tensor(
-    x: OpArg | _ArrayDataProtocol, dtype: DTypeLike = None
+    x: OpArg | OpValue | _ArrayDataProtocol, dtype: DTypeLike = None
 ) -> _SwitcherooTensor:
     """Converts the input to an `ml_switcheroo_compiler` Tensor.
 
@@ -78,7 +103,7 @@ def _to_tensor(
             node = LogicalNode(
                 id=out_id,
                 op_type="Constant",
-                attributes={"value": val},
+                attributes={"value": _to_constant_attr(val)},
                 shape_metadata=x.shape,
             )
             _tracer.add_node(node)
@@ -177,7 +202,7 @@ def _to_tensor(
         node = LogicalNode(
             id=out_id,
             op_type="Constant",
-            attributes={"value": x},
+            attributes={"value": _to_constant_attr(x)},
             shape_metadata=shape,
         )
         _tracer.add_node(node)
@@ -202,7 +227,7 @@ def _to_tensor(
         ):
             pass
 
-    payload: OpArg | _ArrayDataProtocol = (
+    payload: OpArg | OpValue | _ArrayDataProtocol = (
         _flatten_nested(x) if isinstance(x, (list, tuple)) else x
     )
 
@@ -213,13 +238,13 @@ def _to_tensor(
 
 
 def _wrap(
-    x: Tensor
+    x: OpValue
+    | Tensor
     | _SwitcherooTensor
     | ProxyTensor
     | Scalar
     | NestedSequence
-    | tuple[_SwitcherooTensor | Tensor, ...]
-    | list[_SwitcherooTensor | Tensor]
+    | Sequence[OpValue | _SwitcherooTensor | Tensor]
     | None,
 ) -> Tensor:
     """Wraps an `ml_switcheroo_compiler` Tensor or scalar into `zero_torch.Tensor`.
@@ -238,8 +263,8 @@ def _wrap(
 
 
 def _wrap_tuple(
-    x: tuple[_SwitcherooTensor | Tensor, ...]
-    | list[_SwitcherooTensor | Tensor]
+    x: OpValue
+    | Sequence[OpValue | _SwitcherooTensor | Tensor]
     | _SwitcherooTensor
     | Tensor
     | None,
@@ -258,7 +283,11 @@ def _wrap_tuple(
 
 
 def _wrap_list(
-    x: Sequence[_SwitcherooTensor | Tensor] | _SwitcherooTensor | Tensor | None,
+    x: OpValue
+    | Sequence[OpValue | _SwitcherooTensor | Tensor]
+    | _SwitcherooTensor
+    | Tensor
+    | None,
 ) -> list[Tensor]:
     """Wraps a sequence of `ml_switcheroo_compiler` Tensors into a list of `zero_torch.Tensor`s.
 
@@ -280,7 +309,7 @@ class Tensor:
 
     def __init__(
         self,
-        data: OpArg | _ArrayDataProtocol = None,
+        data: OpArg | OpValue | _ArrayDataProtocol = None,
         requires_grad: bool = False,
         dtype: DTypeLike = None,
     ) -> None:
@@ -386,7 +415,17 @@ class Tensor:
         self._retains_grad = True
 
     @property
-    def data(self) -> ProxyTensor | _ArrayDataProtocol | list[Scalar] | Scalar | None:
+    def data(
+        self,
+    ) -> (
+        _SwitcherooTensor
+        | OpValue
+        | ProxyTensor
+        | _ArrayDataProtocol
+        | list[Scalar]
+        | Scalar
+        | None
+    ):
         """Gets the underlying tensor data payload or proxy.
 
         Returns:
@@ -395,7 +434,17 @@ class Tensor:
         return self._tensor.data
 
     @property
-    def _data(self) -> ProxyTensor | _ArrayDataProtocol | list[Scalar] | Scalar | None:
+    def _data(
+        self,
+    ) -> (
+        _SwitcherooTensor
+        | OpValue
+        | ProxyTensor
+        | _ArrayDataProtocol
+        | list[Scalar]
+        | Scalar
+        | None
+    ):
         """Gets the underlying private tensor data payload or proxy.
 
         Returns:
@@ -410,7 +459,7 @@ class Tensor:
         Returns:
             Tuple of dimension sizes.
         """
-        return tuple(int(s or 0) for s in self._tensor.shape)
+        return tuple(_builtin_int(str(s)) if s else 0 for s in self._tensor.shape)
 
     @property
     def dtype(self) -> DType:
@@ -514,7 +563,7 @@ class Tensor:
         Returns:
             Formatted string representation of the tensor.
         """
-        return self.__repr__()
+        return repr(self)
 
     def tolist(self) -> NestedList | Scalar:
         """Returns the tensor data as a (possibly nested) Python list or scalar.
@@ -1585,7 +1634,7 @@ class Tensor:
         )
         return zero_torch.allclose(
             self,
-            other,
+            Tensor(other),
             rtol=_builtin_float(rtol)
             if isinstance(rtol, (_builtin_int, _builtin_float))
             else 1e-5,
@@ -4340,7 +4389,10 @@ class Tensor:
         return Tensor(self, requires_grad=self.requires_grad, dtype=self.dtype)
 
     def index_put_(
-        self, indices: OpArg = None, values: OpArg = None, accumulate: OpArg = None
+        self,
+        indices: OpArg | tuple[Tensor, ...] = None,
+        values: OpArg = None,
+        accumulate: OpArg = None,
     ) -> Tensor:
         """Applies `index_put_` on the tensor.
 
@@ -4660,7 +4712,7 @@ class Tensor:
         )
         return zero_torch.isclose(
             self,
-            other,
+            Tensor(other),
             rtol=_builtin_float(rtol)
             if isinstance(rtol, (_builtin_int, _builtin_float))
             else 1e-5,
@@ -6066,7 +6118,7 @@ class Tensor:
         )
         res = zero_torch.zeros(
             target,
-            dtype=dtype if dtype is not None else self.dtype,
+            dtype=dtype if isinstance(dtype, (DType, str)) else self.dtype,
         )
         res.requires_grad = (
             _builtin_bool(requires_grad) if requires_grad is not None else False
@@ -6112,7 +6164,7 @@ class Tensor:
         )
         res = zero_torch.zeros(
             target,
-            dtype=dtype if dtype is not None else self.dtype,
+            dtype=dtype if isinstance(dtype, (DType, str)) else self.dtype,
         )
         res.requires_grad = (
             _builtin_bool(requires_grad) if requires_grad is not None else False
@@ -6160,7 +6212,7 @@ class Tensor:
             fill_value
             if isinstance(fill_value, (_builtin_int, _builtin_float, _builtin_bool))
             else 0.0,
-            dtype=dtype if dtype is not None else self.dtype,
+            dtype=dtype if isinstance(dtype, (DType, str)) else self.dtype,
         )
         res.requires_grad = (
             _builtin_bool(requires_grad) if requires_grad is not None else False
@@ -6203,7 +6255,7 @@ class Tensor:
         )
         res = zero_torch.ones(
             target,
-            dtype=dtype if dtype is not None else self.dtype,
+            dtype=dtype if isinstance(dtype, (DType, str)) else self.dtype,
         )
         res.requires_grad = (
             _builtin_bool(requires_grad) if requires_grad is not None else False
@@ -6239,7 +6291,7 @@ class Tensor:
         )
         return Tensor(
             data,
-            dtype=dtype if dtype is not None else self.dtype,
+            dtype=dtype if isinstance(dtype, (DType, str)) else self.dtype,
             requires_grad=_builtin_bool(requires_grad)
             if requires_grad is not None
             else False,
@@ -6281,7 +6333,7 @@ class Tensor:
         )
         res = zero_torch.zeros(
             target,
-            dtype=dtype if dtype is not None else self.dtype,
+            dtype=dtype if isinstance(dtype, (DType, str)) else self.dtype,
         )
         res.requires_grad = (
             _builtin_bool(requires_grad) if requires_grad is not None else False
@@ -6804,7 +6856,7 @@ class Tensor:
 
     def register_hook(
         self, hook: Callable[[Tensor], Tensor | None] | None = None
-    ) -> OpArg:
+    ) -> RemovableHandle[Callable[[Tensor], Tensor | None]] | None:
         """Registers a backward hook on the tensor.
 
         Args:
@@ -8144,7 +8196,7 @@ class Tensor:
             Result of `take`.
         """
         _ = (indices,)
-        return zero_torch.take(self, indices)
+        return zero_torch.take(self, Tensor(indices))
 
     def take_along_dim(self, indices: OpArg = None, dim: OpArg = None) -> Tensor:
         """Applies `take_along_dim` on the tensor.

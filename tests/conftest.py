@@ -10,7 +10,7 @@ import pytest
 from ml_switcheroo_compiler.core.config import EagerMode
 from ml_switcheroo_compiler.core.dtype import DType
 
-from zero_torch._types import NestedList, NestedSequence, OpArg, Scalar
+from zero_torch._types import NestedList, NestedSequence, OpArg, OpReturn, Scalar
 
 
 def flatten_scalars(data: NestedSequence | NestedList | Scalar) -> list[Scalar]:
@@ -146,7 +146,7 @@ def assert_allclose(
             assert_allclose(a_item, e_item, rtol=rtol, atol=atol)
 
 
-def assert_op_output(res: OpArg) -> None:
+def assert_op_output(res: OpArg | OpReturn) -> None:
     """Asserts that an operation return value is a well-formed Tensor, container of Tensors, or valid primitive/None.
 
     Args:

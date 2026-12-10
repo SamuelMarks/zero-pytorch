@@ -15,7 +15,7 @@ from ml_switcheroo_compiler.ops.configs import ConvConfig
 from ml_switcheroo_compiler.ops.nn.normalization import (
     group_norm as _compiler_group_norm,
 )
-from ml_switcheroo_compiler.ops.reductions.frontend_utils import _emit_reduction_node
+from ml_switcheroo_compiler.ops.reductions.api_utils import _emit_reduction_node
 from ml_switcheroo_compiler.ops.shape.indexing import where as _where
 
 import zero_torch
@@ -4316,6 +4316,111 @@ def scaled_grouped_mm(
     )
 
 
+def scaled_addmm(
+    input: Tensor,
+    mat1: Tensor,
+    mat2: Tensor,
+    scale_a: Tensor | Sequence[Tensor],
+    scale_recipe_a: OpArg = None,
+    scale_b: Tensor | Sequence[Tensor] | None = None,
+    scale_recipe_b: OpArg = None,
+    swizzle_a: OpArg = None,
+    swizzle_b: OpArg = None,
+    contraction_dim: Sequence[int] = (),
+    use_fast_accum: bool = False,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+) -> Tensor:
+    """Computes a scaled matrix product and adds it to `input`: `beta * input + alpha * scaled_mm(mat1, mat2)`.
+
+    Args:
+        input: Matrix accumulated into the scaled matrix product.
+        mat1: Left matrix operand.
+        mat2: Right matrix operand.
+        scale_a: Tensor or sequence of tensors containing scaling factors for `mat1`.
+        scale_recipe_a: Scaling recipe for `mat1`.
+        scale_b: Tensor or sequence of tensors containing scaling factors for `mat2`.
+        scale_recipe_b: Scaling recipe for `mat2`.
+        swizzle_a: Optional swizzling pattern for `scale_a`.
+        swizzle_b: Optional swizzling pattern for `scale_b`.
+        contraction_dim: Contraction dimensions tuple or list.
+        use_fast_accum: Whether to enable tensor-core fast accumulation.
+        beta: Multiplier for `input`.
+        alpha: Multiplier for the scaled matrix product.
+
+    Returns:
+        Accumulated scaled matrix product tensor.
+    """
+    prod = scaled_mm(
+        mat1,
+        mat2,
+        scale_a,
+        scale_recipe_a,
+        scale_b,
+        scale_recipe_b,
+        swizzle_a,
+        swizzle_b,
+        contraction_dim=contraction_dim,
+        use_fast_accum=use_fast_accum,
+    )
+    return input * beta + prod * alpha
+
+
+def scaled_addmm_(
+    input: Tensor,
+    mat1: Tensor,
+    mat2: Tensor,
+    scale_a: Tensor | Sequence[Tensor],
+    scale_recipe_a: OpArg = None,
+    scale_b: Tensor | Sequence[Tensor] | None = None,
+    scale_recipe_b: OpArg = None,
+    swizzle_a: OpArg = None,
+    swizzle_b: OpArg = None,
+    contraction_dim: Sequence[int] = (),
+    use_fast_accum: bool = False,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+) -> Tensor:
+    """In-place version of `scaled_addmm` accumulating into `input`.
+
+    Args:
+        input: Matrix accumulated in-place with the scaled matrix product.
+        mat1: Left matrix operand.
+        mat2: Right matrix operand.
+        scale_a: Tensor or sequence of tensors containing scaling factors for `mat1`.
+        scale_recipe_a: Scaling recipe for `mat1`.
+        scale_b: Tensor or sequence of tensors containing scaling factors for `mat2`.
+        scale_recipe_b: Scaling recipe for `mat2`.
+        swizzle_a: Optional swizzling pattern for `scale_a`.
+        swizzle_b: Optional swizzling pattern for `scale_b`.
+        contraction_dim: Contraction dimensions tuple or list.
+        use_fast_accum: Whether to enable tensor-core fast accumulation.
+        beta: Multiplier for `input`.
+        alpha: Multiplier for the scaled matrix product.
+
+    Returns:
+        Mutated `input` tensor.
+    """
+    updated = scaled_addmm(
+        input,
+        mat1,
+        mat2,
+        scale_a,
+        scale_recipe_a,
+        scale_b,
+        scale_recipe_b,
+        swizzle_a,
+        swizzle_b,
+        contraction_dim=contraction_dim,
+        use_fast_accum=use_fast_accum,
+        beta=beta,
+        alpha=alpha,
+    )
+    return input.copy_(updated)
+
+
 def assert_int_or_pair(arg: Sequence[int] | int, arg_name: str, message: str) -> None:
     """Asserts that `arg` is an integer or a pair of integers.
 
@@ -4509,6 +4614,8 @@ __all__ = [
     "rnn_cell",
     "rrelu",
     "rrelu_",
+    "scaled_addmm",
+    "scaled_addmm_",
     "scaled_dot_product_attention",
     "scaled_grouped_mm",
     "scaled_mm",

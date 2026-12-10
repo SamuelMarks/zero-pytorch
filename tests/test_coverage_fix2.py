@@ -484,7 +484,7 @@ def test_tensor_methods_and_edge_cases() -> None:
         t_copy_dst.copy_(t_mat)
         assert t_copy_dst.tolist() == [[1.0, 2.0], [3.0, 4.0]]
         with pytest.raises(IndexError):
-            torch.tensor(5.0).__getitem__(0)
+            torch.tensor(5.0)[0]
         st_list_data = SwitcherooTensor(
             data=[10.0, 20.0],
             config=TensorConfig(shape=(2,), dtype=DType.Float32, device="cpu"),
@@ -2274,9 +2274,9 @@ def test_utils_data_and_dataloader_full_coverage() -> None:
         assert concat_ds[4][0].item() == 20.0
         assert concat_ds[-1][0].item() == 30.0
         with pytest.raises(ValueError):
-            concat_ds.__getitem__(-10)
+            concat_ds[-10]
         with pytest.raises(IndexError):
-            concat_ds.__getitem__(10)
+            concat_ds[10]
         concat_custom = data.ConcatDataset([ds], cumulative_sizes=[3])
         assert len(concat_custom) == 3
 

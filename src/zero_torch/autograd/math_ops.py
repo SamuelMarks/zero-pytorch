@@ -7,9 +7,10 @@ from collections.abc import Sequence
 import ml_switcheroo_compiler.ops.reductions as reductions
 from ml_switcheroo_compiler import ops
 from ml_switcheroo_compiler.ops.base import get_op
+from ml_switcheroo_compiler.ops.dispatcher import dispatch_multi_op
 
 import zero_torch
-from zero_torch._types import OpArg, SliceIndexType, TensorLike
+from zero_torch._types import DimArg, OpArg, SliceIndexType, TensorLike
 from zero_torch.tensor import Tensor, _to_tensor, _wrap, _wrap_tuple
 
 from .function import Context, Function
@@ -118,6 +119,7 @@ class AddBackward(Function):
         """
         grad_output = grad_outputs[0]
         a, b = ctx.saved_tensors
+        assert a is not None and b is not None
         grad_a = (
             _unbroadcast(grad_output, a.shape)
             if isinstance(a, Tensor) and a.requires_grad
@@ -166,6 +168,7 @@ class SubBackward(Function):
         """
         grad_output = grad_outputs[0]
         a, b = ctx.saved_tensors
+        assert a is not None and b is not None
         grad_a = (
             _unbroadcast(grad_output, a.shape)
             if isinstance(a, Tensor) and a.requires_grad
@@ -214,6 +217,7 @@ class MulBackward(Function):
         """
         grad_output = grad_outputs[0]
         a, b = ctx.saved_tensors
+        assert a is not None and b is not None
         grad_a = (
             _unbroadcast(grad_output * b, a.shape)
             if isinstance(a, Tensor) and a.requires_grad
@@ -262,6 +266,7 @@ class DivBackward(Function):
         """
         grad_output = grad_outputs[0]
         a, b = ctx.saved_tensors
+        assert a is not None and b is not None
         grad_a = (
             _unbroadcast(grad_output / b, a.shape)
             if isinstance(a, Tensor) and a.requires_grad
@@ -310,6 +315,7 @@ class MatmulBackward(Function):
         """
         grad_output = grad_outputs[0]
         a, b = ctx.saved_tensors
+        assert a is not None and b is not None
         grad_a: Tensor | None = None
         if isinstance(a, Tensor) and a.requires_grad:
             b_t = _wrap(get_op("Transpose")()(_to_tensor(b)))
@@ -358,6 +364,7 @@ class PowBackward(Function):
         """
         grad_output = grad_outputs[0]
         a, b = ctx.saved_tensors
+        assert a is not None and b is not None
         grad_a: Tensor | None = None
         if isinstance(a, Tensor) and a.requires_grad:
             b_minus_1 = _wrap(ops.subtract(_to_tensor(b), _to_tensor(1)))
@@ -697,7 +704,7 @@ class SumBackward(Function):
     def forward(
         ctx: Context,
         a: TensorLike,
-        axis: OpArg = None,
+        axis: DimArg = None,
         keepdims: OpArg = False,
     ) -> Tensor:
         """Performs sum reduction forward pass.
@@ -750,7 +757,7 @@ class MeanBackward(Function):
     def forward(
         ctx: Context,
         a: TensorLike,
-        axis: OpArg = None,
+        axis: DimArg = None,
         keepdims: OpArg = False,
     ) -> Tensor:
         """Performs mean reduction forward pass.
@@ -1526,7 +1533,7 @@ class SplitBackward(Function):
             Tuple of split `Tensor` parts.
         """
         parts = _wrap_tuple(
-            get_op("Split")()(a._tensor, split_size_or_sections, axis=dim)
+            dispatch_multi_op("Split", a._tensor, split_size_or_sections, axis=dim)
         )
         ctx.save_for_backward(a, dim, *parts)
         return parts

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforces 100% static typing (no Any/object/cast/getattr/setattr/hasattr) and 100% docstring (module, class, function, arg, return) coverage."""
+"""Enforces 100% static typing (zero Any/object/cast/getattr/setattr/hasattr/attrgetter/vars) and 100% docstring (module, class, function, arg, return) coverage."""
 
 from __future__ import annotations
 
@@ -9,16 +9,30 @@ import sys
 from pathlib import Path
 
 FORBIDDEN_CALLS: set[str] = {
+    "attrgetter",
     "cast",
-    "getattr",
-    "setattr",
-    "hasattr",
     "delattr",
+    "getattr",
+    "globals",
+    "hasattr",
+    "locals",
+    "setattr",
+    "vars",
 }
 
 FORBIDDEN_NAMES: set[str] = {
     "Any",
     "object",
+}
+
+FORBIDDEN_DUNDERS: set[str] = {
+    "__builtins__",
+    "__class__",
+    "__delattr__",
+    "__dict__",
+    "__getattr__",
+    "__getattribute__",
+    "__setattr__",
 }
 
 ARGS_HEADER_RE = re.compile(r"^\s*Args:\s*$", re.MULTILINE)
@@ -110,7 +124,7 @@ def check_file(file_path: Path) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if alias.name in ("Any", "cast"):
+                if alias.name in ("Any", "attrgetter", "cast"):
                     errors.append(
                         f"{file_path}:{node.lineno}: forbidden import '{alias.name}'"
                     )
@@ -124,24 +138,12 @@ def check_file(file_path: Path) -> list[str]:
                 errors.append(
                     f"{file_path}:{node.lineno}: forbidden symbol '{node.id}'"
                 )
-            elif node.id in (
-                "__dict__",
-                "__builtins__",
-                "__getattr__",
-                "__setattr__",
-                "__delattr__",
-            ):
+            elif node.id in FORBIDDEN_DUNDERS:
                 errors.append(
                     f"{file_path}:{node.lineno}: forbidden dunder '{node.id}'"
                 )
         elif isinstance(node, ast.Attribute):
-            if node.attr in (
-                "__dict__",
-                "__builtins__",
-                "__getattr__",
-                "__setattr__",
-                "__delattr__",
-            ):
+            if node.attr in FORBIDDEN_DUNDERS:
                 errors.append(
                     f"{file_path}:{node.lineno}: forbidden dunder attribute '{node.attr}'"
                 )
@@ -170,7 +172,12 @@ def check_file(file_path: Path) -> list[str]:
                     f"{file_path}:{node.lineno}: class '{node.name}' missing docstring"
                 )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in ("__getattr__", "__setattr__", "__delattr__"):
+            if node.name in (
+                "__getattr__",
+                "__getattribute__",
+                "__setattr__",
+                "__delattr__",
+            ):
                 errors.append(
                     f"{file_path}:{node.lineno}: forbidden dunder method '{node.name}'"
                 )
@@ -258,9 +265,10 @@ def check_file(file_path: Path) -> list[str]:
                     f"{file_path}:{node.lineno}: forbidden call '{node.func.id}()'"
                 )
             elif isinstance(node.func, ast.Attribute) and (
-                node.func.attr in ("getattr", "setattr", "hasattr", "delattr")
+                node.func.attr
+                in ("attrgetter", "delattr", "getattr", "hasattr", "setattr")
                 or (
-                    node.func.attr == "cast"
+                    node.func.attr in ("cast", "globals", "locals", "vars")
                     and isinstance(node.func.value, ast.Name)
                     and node.func.value.id in ("typing", "builtins")
                 )

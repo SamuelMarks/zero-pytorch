@@ -1,0 +1,660 @@
+"""ml-switcheroo-compiler v0.0.4 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-pytorch."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from ml_switcheroo_compiler.contracts import (
+    CheckedIso,
+    DialectEqualityWitnesses,
+    DialectLawSamples,
+    FrontendDialectContract,
+    FunctionalizedModule,
+    RNGDisciplineWitness,
+    SpatialLayout,
+    StateParadigm,
+    TensorTree,
+    verify_frontend_dialect_laws,
+)
+from ml_switcheroo_compiler.core.config import EagerMode
+from ml_switcheroo_compiler.core.device import Device as CompilerDevice
+from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
+from ml_switcheroo_compiler.core.errors import (
+    CompilerDomainError,
+    InvariantViolationFault,
+)
+from ml_switcheroo_compiler.core.tensor import Tensor as SwitcherooTensor
+from ml_switcheroo_ir import (
+    Codec,
+    CodecError,
+    Eq,
+    Err,
+    NonEmpty,
+    Ok,
+    Result,
+    Validation,
+    is_non_bool_int,
+)
+
+from zero_torch.nn.linear import Linear
+from zero_torch.nn.module import Module
+from zero_torch.tensor import Tensor
+
+_CANONICAL_TORCH_DTYPE_MAP: dict[str, CompilerDType] = {
+    "float64": CompilerDType.float64,
+    "float32": CompilerDType.float32,
+    "float16": CompilerDType.float16,
+    "bfloat16": CompilerDType.bfloat16,
+    "complex64": CompilerDType.complex64,
+    "complex128": CompilerDType.complex128,
+    "int64": CompilerDType.int64,
+    "int32": CompilerDType.int32,
+    "int16": CompilerDType.int16,
+    "int8": CompilerDType.int8,
+    "uint64": CompilerDType.uint64,
+    "uint32": CompilerDType.uint32,
+    "uint16": CompilerDType.uint16,
+    "uint8": CompilerDType.uint8,
+    "bool": CompilerDType.bool,
+}
+
+
+@dataclass(frozen=True)
+class TorchDeviceSpec:
+    """Immutable PyTorch frontend device witness (`type`, `index`).
+
+    Attributes:
+        type: Canonical lowercase device family (`"cpu"`, `"cuda"`, `"mps"`, `"meta"`).
+        index: Non-negative device ordinal index.
+    """
+
+    type: str = "cpu"
+    index: int = 0
+
+
+@dataclass(frozen=True)
+class TorchGeneratorSeed:
+    """Immutable PyTorch PRNG generator state witness (`seed`, `offset`).
+
+    Attributes:
+        seed: Non-negative 31-bit integer seed.
+        offset: Non-negative stream offset counter.
+    """
+
+    seed: int
+    offset: int = 0
+
+
+def _torch_tensor_to_compiler(
+    tensor: Tensor,
+) -> Result[CompilerDomainError, SwitcherooTensor]:
+    """Lift a strided `zero_torch.Tensor` into a canonical `ml_switcheroo_compiler.Tensor`.
+
+    Args:
+        tensor: Frontend `zero_torch.Tensor` instance.
+
+    Returns:
+        `Ok(SwitcherooTensor)` for dense strided tensors, or `Err(InvariantViolationFault)` if sparse.
+    """
+    if tensor._is_sparse:
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_torch.tensor_iso",
+                invariant="strided_tensor_required",
+                context=f"Sparse tensor layout {tensor.layout!r} must be densified before dense Tensor iso",
+            )
+        )
+    return Ok(tensor._tensor)
+
+
+def _compiler_tensor_to_torch(
+    tensor: SwitcherooTensor,
+) -> Result[CompilerDomainError, Tensor]:
+    """Project a canonical `ml_switcheroo_compiler.Tensor` into a `zero_torch.Tensor`.
+
+    Args:
+        tensor: Compiler `Tensor` instance.
+
+    Returns:
+        `Ok(Tensor)` wrapping `tensor`.
+    """
+    return Ok(Tensor(tensor))
+
+
+ZERO_TORCH_TENSOR_ISO: CheckedIso[Tensor, SwitcherooTensor] = CheckedIso(
+    to_target=_torch_tensor_to_compiler,
+    from_target=_compiler_tensor_to_torch,
+)
+
+
+def _encode_torch_dtype(dtype_name: str) -> CompilerDType:
+    """Encode a canonical PyTorch dtype string into `CompilerDType`.
+
+    Args:
+        dtype_name: Canonical dtype name (e.g. `"float32"` or `"torch.float32"`).
+
+    Returns:
+        Corresponding `CompilerDType` enum member.
+    """
+    normalized = (
+        dtype_name.strip().lower().removeprefix("torch.").removeprefix("dtype.")
+    )
+    return _CANONICAL_TORCH_DTYPE_MAP.get(normalized, CompilerDType.float32)
+
+
+def _decode_torch_dtype(wire_dtype: CompilerDType) -> Result[CodecError, str]:
+    """Decode a `CompilerDType` wire enum into a canonical PyTorch dtype string.
+
+    Args:
+        wire_dtype: Compiler `DType` enum value.
+
+    Returns:
+        `Ok` canonical dtype string or `Err(CodecError)`.
+    """
+    if wire_dtype.value not in _CANONICAL_TORCH_DTYPE_MAP:
+        return Err(
+            CodecError(
+                path=("dtype",),
+                expected="supported PyTorch DType",
+                actual_description=str(wire_dtype.value),
+                message=f"Unsupported PyTorch dtype {wire_dtype.value!r}",
+            )
+        )
+    return Ok(str(wire_dtype.value))
+
+
+ZERO_TORCH_DTYPE_CODEC: Codec[CompilerDType, str] = Codec(
+    encode=_encode_torch_dtype,
+    decode=_decode_torch_dtype,
+)
+
+
+def _encode_torch_device(dev: TorchDeviceSpec) -> CompilerDevice:
+    """Encode a `TorchDeviceSpec` into a `ml_switcheroo_compiler.core.device.Device`.
+
+    Args:
+        dev: Frontend `TorchDeviceSpec` instance.
+
+    Returns:
+        Canonical compiler `Device`.
+    """
+    return CompilerDevice(dev.type, dev.index)
+
+
+def _decode_torch_device(
+    wire_dev: CompilerDevice,
+) -> Result[CodecError, TorchDeviceSpec]:
+    """Decode a `ml_switcheroo_compiler.core.device.Device` into a `TorchDeviceSpec`.
+
+    Args:
+        wire_dev: Compiler `Device` instance.
+
+    Returns:
+        `Ok(TorchDeviceSpec)` or `Err(CodecError)` if device type is empty or ordinal is negative.
+    """
+    cleaned_type = wire_dev.type.strip().lower()
+    if not cleaned_type or wire_dev.index < 0:
+        return Err(
+            CodecError(
+                path=("device",),
+                expected="non-empty device type with non-negative ordinal",
+                actual_description=f"({wire_dev.type!r}, {wire_dev.index})",
+                message=f"Invalid compiler device ({wire_dev.type!r}, {wire_dev.index})",
+            )
+        )
+    return Ok(TorchDeviceSpec(type=cleaned_type, index=wire_dev.index))
+
+
+ZERO_TORCH_DEVICE_CODEC: Codec[CompilerDevice, TorchDeviceSpec] = Codec(
+    encode=_encode_torch_device,
+    decode=_decode_torch_device,
+)
+
+
+def _mix_seed_31bit(seed: int, offset: int, stream_idx: int) -> int:
+    """Deterministically mix `(seed, offset, stream_idx)` into a 31-bit non-negative seed integer.
+
+    Args:
+        seed: Base seed integer.
+        offset: Generator stream offset.
+        stream_idx: Subkey index (`0 <= stream_idx < num`).
+
+    Returns:
+        Non-negative 31-bit integer sub-seed.
+    """
+    acc = (seed ^ (offset * 0x9E3779B9) ^ ((stream_idx + 1) * 0x85EBCA6B)) & 0xFFFFFFFF
+    acc = ((acc ^ (acc >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+    acc = ((acc ^ (acc >> 15)) * 0x846CA68B) & 0xFFFFFFFF
+    return (acc ^ (acc >> 16)) & 0x7FFFFFFF
+
+
+def _split_generator_seed(
+    gen: TorchGeneratorSeed,
+    num: int,
+) -> Result[CompilerDomainError, tuple[TorchGeneratorSeed, ...]]:
+    """Deterministically split a `TorchGeneratorSeed` into `num` independent sub-seeds.
+
+    Args:
+        gen: Source `TorchGeneratorSeed`.
+        num: Positive number of sub-seeds to derive.
+
+    Returns:
+        `Ok` tuple of `num` derived `TorchGeneratorSeed` values, or `Err`.
+    """
+    if not is_non_bool_int(num) or num <= 0 or gen.seed < 0 or gen.offset < 0:
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_torch.rng_discipline",
+                invariant="valid_generator_split_request",
+                context=f"Expected non-negative seed/offset and num >= 1, got gen={gen}, num={num}",
+            )
+        )
+    subkeys = tuple(
+        TorchGeneratorSeed(
+            seed=_mix_seed_31bit(gen.seed, gen.offset, idx),
+            offset=gen.offset + idx + 1,
+        )
+        for idx in range(num)
+    )
+    return Ok(subkeys)
+
+
+def _generator_to_canonical_seed(
+    gen: TorchGeneratorSeed,
+) -> Result[CompilerDomainError, SwitcherooTensor]:
+    """Encode a `TorchGeneratorSeed` into a canonical 2-element `int32` seed `SwitcherooTensor`.
+
+    Args:
+        gen: Frontend `TorchGeneratorSeed`.
+
+    Returns:
+        `Ok(SwitcherooTensor)` of shape `(2,)` and dtype `int32`, or `Err`.
+    """
+    if (
+        not is_non_bool_int(gen.seed)
+        or not is_non_bool_int(gen.offset)
+        or gen.seed < 0
+        or gen.offset < 0
+    ):
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_torch.rng_discipline",
+                invariant="non_negative_generator_seed",
+                context=f"Expected non-negative int seed/offset, got {gen}",
+            )
+        )
+    seed_t = Tensor([gen.seed, gen.offset], dtype=CompilerDType.int32)
+    return Ok(seed_t._tensor)
+
+
+def _generator_from_canonical_seed(
+    seed_tensor: SwitcherooTensor,
+) -> Result[CompilerDomainError, TorchGeneratorSeed]:
+    """Decode a canonical 2-element seed `SwitcherooTensor` into a `TorchGeneratorSeed`.
+
+    Args:
+        seed_tensor: Canonical 2-element seed `SwitcherooTensor`.
+
+    Returns:
+        `Ok(TorchGeneratorSeed)` or `Err(InvariantViolationFault)`.
+    """
+    if seed_tensor.shape != (2,):
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_torch.rng_discipline",
+                invariant="canonical_seed_shape_2",
+                context=f"Expected canonical seed shape (2,), got {seed_tensor.shape}",
+            )
+        )
+    vals = Tensor(seed_tensor).tolist()
+    if (
+        not isinstance(vals, list)
+        or len(vals) != 2
+        or not isinstance(vals[0], (int, float))
+        or not isinstance(vals[1], (int, float))
+    ):
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_torch.rng_discipline",
+                invariant="canonical_seed_numeric_pair",
+                context=f"Expected 2 numeric seed elements, got {vals!r}",
+            )
+        )
+    seed_val = int(vals[0])
+    offset_val = int(vals[1])
+    if seed_val < 0 or offset_val < 0:
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_torch.rng_discipline",
+                invariant="canonical_seed_non_negative",
+                context=f"Expected non-negative seed pair, got ({seed_val}, {offset_val})",
+            )
+        )
+    return Ok(TorchGeneratorSeed(seed=seed_val, offset=offset_val))
+
+
+ZERO_TORCH_RNG_WITNESS: RNGDisciplineWitness[TorchGeneratorSeed] = RNGDisciplineWitness(
+    split_key=_split_generator_seed,
+    to_canonical_seed=_generator_to_canonical_seed,
+    from_canonical_seed=_generator_from_canonical_seed,
+)
+
+
+def _extract_flat_tensor_dict(
+    tree: TensorTree,
+    subsystem: str,
+) -> Result[CompilerDomainError, dict[str, SwitcherooTensor]]:
+    """Validate and extract a flat `dict[str, SwitcherooTensor]` from a `TensorTree` mapping.
+
+    Args:
+        tree: Candidate `TensorTree` expected to map parameter/buffer keys to `SwitcherooTensor`.
+        subsystem: Diagnostic subsystem label.
+
+    Returns:
+        `Ok(dict[str, SwitcherooTensor])` or `Err(InvariantViolationFault)`.
+    """
+    if not isinstance(tree, Mapping):
+        return Err(
+            InvariantViolationFault(
+                subsystem=subsystem,
+                invariant="expected_mapping_tensor_tree",
+                context=f"Expected Mapping[str, Tensor], got {type(tree).__name__}",
+            )
+        )
+    extracted: dict[str, SwitcherooTensor] = {}
+    for key, val in tree.items():
+        if not isinstance(val, SwitcherooTensor):
+            return Err(
+                InvariantViolationFault(
+                    subsystem=subsystem,
+                    invariant="expected_tensor_leaf",
+                    context=f"Key {key!r} did not hold a compiler Tensor leaf",
+                )
+            )
+        extracted[str(key)] = val
+    return Ok(extracted)
+
+
+def functionalize_torch_module(
+    module: Module,
+) -> Result[CompilerDomainError, FunctionalizedModule[Module]]:
+    """Decompose a stateful OOP `zero_torch.nn.Module` into a pure `FunctionalizedModule` witness.
+
+    Witnesses `StateParadigm.STATEFUL_OOP` and `SpatialLayout.NCHW`: extracts all trainable
+    parameters (`named_parameters`) and non-trainable buffers (`named_buffers`), executes
+    stateless pure forward passes on deep-copied module instances without mutating `module`,
+    and reconstructs independent `Module` instances from updated parameter/buffer trees.
+
+    Args:
+        module: Stateful OOP `zero_torch.nn.Module` instance.
+
+    Returns:
+        `Ok(FunctionalizedModule[Module])`.
+    """
+    init_params: dict[str, SwitcherooTensor] = {
+        name: param._tensor for name, param in module.named_parameters()
+    }
+    init_buffers: dict[str, SwitcherooTensor] = {
+        name: buf._tensor for name, buf in module.named_buffers()
+    }
+
+    def _reconstruct(
+        params_tree: TensorTree,
+        buffers_tree: TensorTree,
+    ) -> Result[CompilerDomainError, Module]:
+        """Reconstruct an independent `zero_torch.nn.Module` from pure parameter and buffer trees.
+
+        Args:
+            params_tree: Mapping of trainable parameter compiler tensors.
+            buffers_tree: Mapping of non-trainable buffer compiler tensors.
+
+        Returns:
+            `Ok(Module)` with injected parameters and buffers, or `Err`.
+        """
+        p_res = _extract_flat_tensor_dict(
+            params_tree, "zero_torch.functionalize.params"
+        )
+        if isinstance(p_res, Err):
+            return p_res
+        b_res = _extract_flat_tensor_dict(
+            buffers_tree, "zero_torch.functionalize.buffers"
+        )
+        if isinstance(b_res, Err):
+            return b_res
+
+        cloned = copy.deepcopy(module)
+        for p_name, param_obj in cloned.named_parameters():
+            if p_name not in p_res.value:
+                return Err(
+                    InvariantViolationFault(
+                        subsystem="zero_torch.functionalize.params",
+                        invariant="complete_parameter_keys",
+                        context=f"Missing parameter key {p_name!r} during reconstruction",
+                    )
+                )
+            param_obj._tensor = p_res.value[p_name]
+
+        for b_name, buf_obj in cloned.named_buffers():
+            if b_name not in b_res.value:
+                return Err(
+                    InvariantViolationFault(
+                        subsystem="zero_torch.functionalize.buffers",
+                        invariant="complete_buffer_keys",
+                        context=f"Missing buffer key {b_name!r} during reconstruction",
+                    )
+                )
+            buf_obj._tensor = b_res.value[b_name]
+
+        return Ok(cloned)
+
+    def _pure_forward(
+        params_tree: TensorTree,
+        buffers_tree: TensorTree,
+        inputs: tuple[SwitcherooTensor, ...],
+    ) -> Result[CompilerDomainError, tuple[TensorTree, TensorTree]]:
+        """Execute a pure stateless forward pass over `(params_tree, buffers_tree, inputs)`.
+
+        Args:
+            params_tree: Pure trainable parameter tree.
+            buffers_tree: Pure non-trainable buffer tree.
+            inputs: Tuple of forward input compiler tensors.
+
+        Returns:
+            `Ok((output_tree, updated_buffers_tree))` or `Err`.
+        """
+        if not inputs:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.functionalize.forward",
+                    invariant="non_empty_inputs",
+                    context="Expected at least one input tensor for Module forward pass",
+                )
+            )
+        rebuilt_res = _reconstruct(params_tree, buffers_tree)
+        if isinstance(rebuilt_res, Err):
+            return rebuilt_res
+        rebuilt_mod = rebuilt_res.value
+        with EagerMode():
+            torch_inputs = tuple(Tensor(inp) for inp in inputs)
+            raw_out = rebuilt_mod(*torch_inputs)
+        out_tree: TensorTree
+        if isinstance(raw_out, Tensor):
+            out_tree = raw_out._tensor
+        elif isinstance(raw_out, tuple) and all(
+            isinstance(elem, Tensor) for elem in raw_out
+        ):
+            out_tree = tuple(
+                elem._tensor for elem in raw_out if isinstance(elem, Tensor)
+            )
+        else:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.functionalize.forward",
+                    invariant="tensor_or_tuple_forward_output",
+                    context=f"Unsupported Module forward output type {type(raw_out).__name__}",
+                )
+            )
+        updated_buffers: dict[str, SwitcherooTensor] = {
+            name: buf._tensor for name, buf in rebuilt_mod.named_buffers()
+        }
+        return Ok((out_tree, updated_buffers))
+
+    return Ok(
+        FunctionalizedModule(
+            trainable_params=init_params,
+            non_trainable_buffers=init_buffers,
+            pure_forward=_pure_forward,
+            reconstruct=_reconstruct,
+        )
+    )
+
+
+def _compiler_tensors_equal(lhs: SwitcherooTensor, rhs: SwitcherooTensor) -> bool:
+    """Compare two `ml_switcheroo_compiler.Tensor` instances by shape, dtype, and eager values.
+
+    Args:
+        lhs: First compiler tensor.
+        rhs: Second compiler tensor.
+
+    Returns:
+        `True` when shape, dtype, and element values are identical.
+    """
+    return (
+        lhs.shape == rhs.shape
+        and lhs.dtype == rhs.dtype
+        and Tensor(lhs).tolist() == Tensor(rhs).tolist()
+    )
+
+
+def _torch_tensors_equal(lhs: Tensor, rhs: Tensor) -> bool:
+    """Compare two `zero_torch.Tensor` instances by shape, dtype, and eager values.
+
+    Args:
+        lhs: First `zero_torch` tensor.
+        rhs: Second `zero_torch` tensor.
+
+    Returns:
+        `True` when shape, dtype, and element values match.
+    """
+    return (
+        lhs.shape == rhs.shape
+        and str(lhs.dtype) == str(rhs.dtype)
+        and lhs.tolist() == rhs.tolist()
+    )
+
+
+ZERO_TORCH_TENSOR_EQ: Eq[Tensor] = Eq(eq=_torch_tensors_equal)
+COMPILER_TENSOR_VALUE_EQ: Eq[SwitcherooTensor] = Eq(eq=_compiler_tensors_equal)
+ZERO_TORCH_DTYPE_STR_EQ: Eq[str] = Eq(eq=lambda a, b: a == b)
+ZERO_TORCH_DEVICE_EQ: Eq[TorchDeviceSpec] = Eq(eq=lambda a, b: a == b)
+ZERO_TORCH_RNG_EQ: Eq[TorchGeneratorSeed] = Eq(eq=lambda a, b: a == b)
+
+ZERO_TORCH_EQUALITY_WITNESSES: DialectEqualityWitnesses[
+    Tensor, str, TorchDeviceSpec, TorchGeneratorSeed
+] = DialectEqualityWitnesses(
+    frontend_tensor_eq=ZERO_TORCH_TENSOR_EQ,
+    compiler_tensor_eq=COMPILER_TENSOR_VALUE_EQ,
+    dtype_eq=ZERO_TORCH_DTYPE_STR_EQ,
+    device_eq=ZERO_TORCH_DEVICE_EQ,
+    rng_eq=ZERO_TORCH_RNG_EQ,
+)
+
+ZERO_TORCH_DIALECT_CONTRACT: FrontendDialectContract[
+    Tensor, str, TorchDeviceSpec, Module, TorchGeneratorSeed
+] = FrontendDialectContract(
+    dialect_name="zero_torch",
+    spatial_layout=SpatialLayout.NCHW,
+    state_paradigm=StateParadigm.STATEFUL_OOP,
+    tensor_iso=ZERO_TORCH_TENSOR_ISO,
+    dtype_codec=ZERO_TORCH_DTYPE_CODEC,
+    device_codec=ZERO_TORCH_DEVICE_CODEC,
+    functionalize_module=functionalize_torch_module,
+    rng_discipline=ZERO_TORCH_RNG_WITNESS,
+)
+
+
+def build_default_torch_dialect_samples() -> DialectLawSamples[
+    Tensor, str, TorchDeviceSpec, Module, TorchGeneratorSeed
+]:
+    """Construct canonical sample values covering all five `FrontendDialectContract` law axes.
+
+    Returns:
+        Sample suite exercising tensor iso, dtype codec, device codec, stateful OOP module
+        functionalization (with both parameters and buffers), and PRNG seed laws.
+    """
+    with EagerMode():
+        t_a = Tensor([[1.0, 2.0], [3.0, 4.0]], dtype=CompilerDType.float32)
+        t_b = Tensor([10, 20, 30], dtype=CompilerDType.int32)
+
+        linear_mod = Linear(2, 2, bias=True)
+        assert linear_mod.weight is not None and linear_mod.bias is not None
+        linear_mod.weight.copy_(Tensor([[0.5, -1.0], [1.5, 2.0]]))
+        linear_mod.bias.copy_(Tensor([0.25, -0.25]))
+        linear_mod.register_buffer("step_count", Tensor([1], dtype=CompilerDType.int32))
+
+    return DialectLawSamples(
+        frontend_tensors=(t_a, t_b),
+        compiler_tensors=(t_a._tensor, t_b._tensor),
+        frontend_dtypes=("float32", "float64", "int64", "int32", "bool"),
+        compiler_dtypes=(
+            CompilerDType.float32,
+            CompilerDType.float64,
+            CompilerDType.int64,
+            CompilerDType.int32,
+            CompilerDType.bool,
+        ),
+        frontend_devices=(
+            TorchDeviceSpec("cpu", 0),
+            TorchDeviceSpec("cuda", 0),
+            TorchDeviceSpec("mps", 0),
+        ),
+        compiler_devices=(
+            CompilerDevice("cpu", 0),
+            CompilerDevice("cuda", 0),
+            CompilerDevice("mps", 0),
+        ),
+        sample_modules=(linear_mod,),
+        sample_inputs=(t_a._tensor,),
+        sample_rngs=(
+            TorchGeneratorSeed(seed=0, offset=0),
+            TorchGeneratorSeed(seed=42, offset=3),
+        ),
+    )
+
+
+def verify_zero_torch_dialect_contract() -> Validation[
+    NonEmpty[CompilerDomainError], None
+]:
+    """Verify that `ZERO_TORCH_DIALECT_CONTRACT` satisfies all `FrontendDialectContract` laws.
+
+    Returns:
+        `Valid(None)` when all five algebraic dialect axes hold.
+    """
+    with EagerMode():
+        return verify_frontend_dialect_laws(
+            ZERO_TORCH_DIALECT_CONTRACT,
+            ZERO_TORCH_EQUALITY_WITNESSES,
+            build_default_torch_dialect_samples(),
+        )
+
+
+__all__ = [
+    "COMPILER_TENSOR_VALUE_EQ",
+    "ZERO_TORCH_DEVICE_CODEC",
+    "ZERO_TORCH_DEVICE_EQ",
+    "ZERO_TORCH_DIALECT_CONTRACT",
+    "ZERO_TORCH_DTYPE_CODEC",
+    "ZERO_TORCH_DTYPE_STR_EQ",
+    "ZERO_TORCH_EQUALITY_WITNESSES",
+    "ZERO_TORCH_RNG_EQ",
+    "ZERO_TORCH_RNG_WITNESS",
+    "ZERO_TORCH_TENSOR_EQ",
+    "ZERO_TORCH_TENSOR_ISO",
+    "TorchDeviceSpec",
+    "TorchGeneratorSeed",
+    "build_default_torch_dialect_samples",
+    "functionalize_torch_module",
+    "verify_zero_torch_dialect_contract",
+]

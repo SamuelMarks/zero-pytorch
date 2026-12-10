@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 from ml_switcheroo_compiler.core import config
 from ml_switcheroo_compiler.core.dtype import DType
-from ml_switcheroo_compiler.ops.reductions.frontend_utils import _emit_reduction_node
+from ml_switcheroo_compiler.ops.reductions.api_utils import _emit_reduction_node
 
 import zero_torch
 from zero_torch._types import (

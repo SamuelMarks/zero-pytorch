@@ -7,14 +7,13 @@ import ast
 import sys
 from pathlib import Path
 
-# Allowed 3rd-party root modules in `src/` and `scripts/`:
+# Allowed 3rd-party root modules in `src/`:
 ALLOWED_MODULES: set[str] = {
     "pydantic",
     "cdd_python",
     "cdd",
     "ml_switcheroo_ir",
     "ml_switcheroo_compiler",
-    "ml_ecosystem_snapshots",
     "zero_torch",
     "zero_jax",
     "zero_flax",
@@ -29,8 +28,15 @@ ALLOWED_MODULES: set[str] = {
     "zero_zoo",
 }
 
+# Additional allowed root modules in `scripts/`:
+ALLOWED_SCRIPTS_MODULES: set[str] = {
+    "ml_ecosystem_snapshots",
+    "scripts",
+}
+
 # Additional allowed root modules in `tests/`:
 ALLOWED_TEST_MODULES: set[str] = {
+    "ml_ecosystem_snapshots",
     "pytest",
     "scripts",
     "tests",
@@ -150,6 +156,8 @@ def _allowed_modules_for_path(file_path: Path) -> set[str]:
     """
     parts = file_path.parts
     allowed = set(ALLOWED_MODULES)
+    if "scripts" in parts:
+        allowed |= ALLOWED_SCRIPTS_MODULES
     if "tests" in parts:
         allowed |= ALLOWED_TEST_MODULES
         if parts[-3:] == PARITY_TEST_SUFFIX:
@@ -272,13 +280,13 @@ def check_file(file_path: Path) -> bool:
 
 
 def main() -> int:
-    """Runs the dependency checker across all Python files in `src/` and `tests/`.
+    """Runs the dependency checker across all Python files in `src/`, `scripts/`, and `tests/`.
 
     Returns:
         Exit code (0 for success, 1 for failure).
     """
     success = True
-    target_dirs = [Path("src"), Path("tests")]
+    target_dirs = [Path("src"), Path("scripts"), Path("tests")]
     if not any(d.exists() for d in target_dirs):
         return 0
 

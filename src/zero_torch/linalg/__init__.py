@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import ml_switcheroo_compiler.ops.linalg as _ops
 from ml_switcheroo_compiler.ops.base import get_op
+from ml_switcheroo_compiler.ops.dispatcher import dispatch_multi_op
 
 import zero_torch
 from zero_torch._types import DTypeLike, OpArg
@@ -43,8 +44,8 @@ def cond(
     Returns:
         Condition number tensor.
     """
-    _ = p
-    return _wrap(_ops.cond(input._tensor, **kwargs))
+    _ = kwargs
+    return _wrap(_ops.cond(input._tensor, p=p))
 
 
 def det(
@@ -85,7 +86,7 @@ def slogdet(
     """
     mat = A if A is not None else (input if input is not None else nan)
     assert mat is not None
-    return _wrap_tuple(get_op("Slogdet")()(mat._tensor, **kwargs))
+    return _wrap_tuple(dispatch_multi_op("Slogdet", mat._tensor, **kwargs))
 
 
 def matrix_rank(
@@ -105,8 +106,9 @@ def matrix_rank(
     Returns:
         Matrix rank tensor.
     """
-    _ = (tol, hermitian)
-    return _wrap(_ops.matrix_rank(input._tensor, **kwargs))
+    _ = kwargs
+    tol_val = float(tol) if isinstance(tol, (int, float)) else None
+    return _wrap(_ops.matrix_rank(input._tensor, tol=tol_val, hermitian=hermitian))
 
 
 def matrix_norm(
@@ -322,7 +324,7 @@ def eig(input: Tensor, **kwargs: OpArg) -> tuple[Tensor, ...]:
     Returns:
         Tuple of `(eigenvalues, eigenvectors)` tensors.
     """
-    return _wrap_tuple(get_op("Eig")()(input._tensor, **kwargs))
+    return _wrap_tuple(dispatch_multi_op("Eig", input._tensor, **kwargs))
 
 
 def eigh(
@@ -341,20 +343,29 @@ def eigh(
         Tuple of `(eigenvalues, eigenvectors)` tensors.
     """
     _ = UPLO
-    return _wrap_tuple(get_op("Eigh")()(input._tensor, **kwargs))
+    return _wrap_tuple(dispatch_multi_op("Eigh", input._tensor, **kwargs))
 
 
-def eigvals(input: Tensor, **kwargs: OpArg) -> Tensor:
+def eigvals(
+    input: Tensor,
+    *,
+    out: Tensor | None = None,
+    **kwargs: OpArg,
+) -> Tensor:
     """Computes the eigenvalues of a square matrix.
 
     Args:
         input: Square matrix tensor.
+        out: Optional output tensor into which eigenvalues are written.
         **kwargs: Optional keyword arguments.
 
     Returns:
         Eigenvalues tensor.
     """
-    return _wrap(get_op("Eigvals")()(input._tensor, **kwargs))
+    res = _wrap(get_op("Eigvals")()(input._tensor, **kwargs))
+    if out is not None:
+        return out.copy_(res)
+    return res
 
 
 def eigvalsh(
@@ -396,10 +407,26 @@ def lu(
     Returns:
         Tuple of `(P, L, U)` tensors.
     """
+    _ = kwargs
     mat = _pick_first(A, input)
-    p_mat, l_mat, u_mat = _wrap_tuple(_ops.lu(mat._tensor, **kwargs))
-    if not pivot:
-        p_mat = zero_torch.eye(mat.shape[-2], dtype=mat.dtype)
+    m = mat.shape[-2]
+    n = mat.shape[-1]
+    k_dim = min(m, n)
+    lu_mat, _ = lu_factor(mat, pivot=pivot)
+    flat = [
+        float(x) if isinstance(x, (int, float)) else 0.0
+        for x in _flatten_nested(lu_mat.tolist())
+    ]
+    l_rows = [
+        [1.0 if i == j else (flat[i * n + j] if i > j else 0.0) for j in range(k_dim)]
+        for i in range(m)
+    ]
+    u_rows = [
+        [flat[i * n + j] if i <= j else 0.0 for j in range(n)] for i in range(k_dim)
+    ]
+    p_mat = zero_torch.eye(m, dtype=mat.dtype)
+    l_mat = Tensor(l_rows, dtype=mat.dtype)
+    u_mat = Tensor(u_rows, dtype=mat.dtype)
     if out is not None:
         out[0].copy_(p_mat)
         out[1].copy_(l_mat)
@@ -602,7 +629,7 @@ def qr(
         Tuple of `(Q, R)` tensors (or `(Tensor([]), R)` when `mode='r'`).
     """
     mat = _pick_first(A, input)
-    q_mat, r_mat = _wrap_tuple(get_op("Qr")()(mat._tensor, **kwargs))
+    q_mat, r_mat = _wrap_tuple(dispatch_multi_op("Qr", mat._tensor, **kwargs))
     if mode == "r":
         q_mat = zero_torch.empty((0,), dtype=mat.dtype)
     if out is not None:
@@ -634,7 +661,7 @@ def svd(
     """
     _ = driver
     mat = _pick_first(A, input)
-    u_mat, s_vec, vh_mat = _wrap_tuple(get_op("Svd")()(mat._tensor, **kwargs))
+    u_mat, s_vec, vh_mat = _wrap_tuple(dispatch_multi_op("Svd", mat._tensor, **kwargs))
     if not full_matrices and len(mat.shape) >= 2:
         k = min(mat.shape[-2], mat.shape[-1])
         if u_mat.shape[-1] > k:
@@ -706,7 +733,7 @@ def inv_ex(
     """
     _ = check_errors
     mat = _pick_first(A, input)
-    return _wrap_tuple(get_op("InvEx")()(mat._tensor, **kwargs))
+    return _wrap_tuple(dispatch_multi_op("InvEx", mat._tensor, **kwargs))
 
 
 def pinv(
@@ -944,14 +971,15 @@ def cross(
     Returns:
         Cross product tensor.
     """
+    _ = kwargs
     ndim = len(input.shape)
     norm_dim = dim if dim >= 0 else ndim + dim
     if norm_dim != ndim - 1:
         in_swapped = input.transpose(norm_dim, -1)
         oth_swapped = other.transpose(norm_dim, -1)
-        res = _wrap(_ops.cross(in_swapped._tensor, oth_swapped._tensor, **kwargs))
+        res = _wrap(_ops.cross(in_swapped._tensor, oth_swapped._tensor))
         return res.transpose(norm_dim, -1)
-    return _wrap(_ops.cross(input._tensor, other._tensor, **kwargs))
+    return _wrap(_ops.cross(input._tensor, other._tensor))
 
 
 def diagonal(
