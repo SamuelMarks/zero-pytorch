@@ -16,6 +16,7 @@ import pytest
 from ml_ecosystem_snapshots import SnapshotNotFoundFault
 from ml_switcheroo_ir import Err, Ok, Result
 
+import zero_torch
 from scripts import (
     check_api_snapshots,
     check_compliance,
@@ -1065,6 +1066,7 @@ def test_update_badges(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
                 "[![Test Coverage](https://img.shields.io/badge/test_coverage-0%25-red.svg)](#)",
                 "[![Doc Coverage](https://img.shields.io/badge/doc_coverage-0%25-red.svg)](#)",
                 "[![API Compliance](https://img.shields.io/badge/api_compliance-0%25-red.svg)](#)",
+                "[![Version](https://img.shields.io/badge/version-0.0.0-blue.svg)](#)",
             ]
         )
         + NL,
@@ -1075,6 +1077,7 @@ def test_update_badges(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert "test_coverage-100%25-brightgreen.svg" in updated
     assert "doc_coverage-100%25-brightgreen.svg" in updated
     assert "api_compliance-100%25-brightgreen.svg" in updated
+    assert f"version-{zero_torch.__version__}-blue.svg" in updated
 
     readme.write_text(
         "[![Doc Coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen.svg)](#)"
@@ -1104,3 +1107,35 @@ def test_lint_typing_entrypoint(
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(Path(lint_typing.__file__).resolve()), run_name="__main__")
     assert exc.value.code == 0
+
+
+def test_version_packaging_and_ci_configuration() -> None:
+    """Verifies `__version__`, dynamic `pyproject.toml` metadata, externalized requirements, and singular `ci.yml`."""
+    repo_root = Path(__file__).resolve().parent.parent
+    expected_version = check_api_snapshots.TORCH_SNAPSHOT_FILENAME.removeprefix(
+        "torch_v"
+    ).removesuffix("_cpu.json")
+    assert zero_torch.__version__ == expected_version
+
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'"{zero_torch.__version__}"' not in pyproject_text
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in (
+        pyproject_text
+    )
+    assert "[tool.hatch.version]" in pyproject_text
+    assert 'path = "src/zero_torch/__init__.py"' in pyproject_text
+    assert 'files = ["requirements.txt"]' in pyproject_text
+    assert 'dev = ["requirements-test.txt", "requirements-dev.txt"]' in pyproject_text
+    assert 'test = ["requirements-test.txt"]' in pyproject_text
+
+    assert (repo_root / "requirements.txt").is_file()
+    assert (repo_root / "requirements-test.txt").is_file()
+    assert (repo_root / "requirements-dev.txt").is_file()
+
+    workflows = sorted((repo_root / ".github" / "workflows").glob("*.yml"))
+    assert [w.name for w in workflows] == ["ci.yml"]
+    ci_text = workflows[0].read_text(encoding="utf-8")
+    assert "tags: [ 'v*' ]" in ci_text
+    assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
+    assert "*-py3-none-any.whl" in ci_text
+    assert "gh release" in ci_text

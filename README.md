@@ -9,7 +9,7 @@
 [![Test Coverage](https://img.shields.io/badge/test_coverage-100%25-brightgreen.svg)](#)
 [![Doc Coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen.svg)](#)
 [![API Compliance](https://img.shields.io/badge/api_compliance-100%25-brightgreen.svg)](#)
-[![Version](https://img.shields.io/badge/version-2.10.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-2.15.0-blue.svg)](#)
 
 Zero-dependency pure Python implementation of the [PyTorch](https://github.com/pytorch/pytorch) API surface.
 

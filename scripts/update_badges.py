@@ -1,4 +1,4 @@
-"""Updates Test Coverage, Doc Coverage, and API Compliance badges in README.md."""
+"""Updates Test Coverage, Doc Coverage, API Compliance, and Version badges in README.md."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import re
 import subprocess
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+
+import zero_torch
 
 if TYPE_CHECKING:
     from typing import TypeAlias
@@ -193,6 +195,14 @@ def update_readme(run_fn: CommandRunnerFn = _default_run_coverage) -> None:
                 + f"[![API Compliance](https://img.shields.io/badge/api_compliance-{api_str}%25-{api_color}.svg)](#)\n"
                 + content[insert_pos:]
             )
+
+    version_re = re.compile(
+        r"\[?\!\[Version\]\(https://img\.shields\.io/badge/version-[^-]+-[a-z]+\.svg\)\]?(?:\(#\))?"
+    )
+    content = version_re.sub(
+        f"[![Version](https://img.shields.io/badge/version-{zero_torch.__version__}-blue.svg)](#)",
+        content,
+    )
 
     with open("README.md", "w", encoding="utf-8") as f:
         f.write(content)

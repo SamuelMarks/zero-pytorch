@@ -64,6 +64,8 @@ from .sparse import sparse_coo_tensor as sparse_coo_tensor
 
 _ = (_TensorConfig, _linalg_decompositions)
 
+__version__: str = "2.15.0"
+
 
 def _resolve_dtype(dtype: DTypeLike) -> DType | None:
     """Resolve optional `DTypeLike` to a concrete compiler `DType`.
