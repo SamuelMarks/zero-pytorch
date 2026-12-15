@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 import zero_torch
-from zero_torch._types import DeviceLike, DTypeLike
+from zero_torch._types import DeviceLike, DTypeLike, _require_not_none
 from zero_torch.nn.init import uniform_
 from zero_torch.tensor import Tensor
 
@@ -142,9 +142,10 @@ class RNNCell(RNNCellBase):
         else:
             h_prev = hx
 
-        assert self.weight_ih is not None and self.weight_hh is not None
-        igates = zero_torch.matmul(input, self.weight_ih.transpose(-2, -1))
-        hgates = zero_torch.matmul(h_prev, self.weight_hh.transpose(-2, -1))
+        w_ih = _require_not_none(self.weight_ih)
+        w_hh = _require_not_none(self.weight_hh)
+        igates = zero_torch.matmul(input, w_ih.transpose(-2, -1))
+        hgates = zero_torch.matmul(h_prev, w_hh.transpose(-2, -1))
         if self.bias_ih is not None and self.bias_hh is not None:
             igates = igates + self.bias_ih
             hgates = hgates + self.bias_hh
@@ -200,9 +201,10 @@ class LSTMCell(RNNCellBase):
         else:
             hx_0, cx_0 = hx
 
-        assert self.weight_ih is not None and self.weight_hh is not None
-        gi = zero_torch.matmul(input, self.weight_ih.transpose(-2, -1))
-        gh = zero_torch.matmul(hx_0, self.weight_hh.transpose(-2, -1))
+        w_ih = _require_not_none(self.weight_ih)
+        w_hh = _require_not_none(self.weight_hh)
+        gi = zero_torch.matmul(input, w_ih.transpose(-2, -1))
+        gh = zero_torch.matmul(hx_0, w_hh.transpose(-2, -1))
         if self.bias_ih is not None and self.bias_hh is not None:
             gi = gi + self.bias_ih
             gh = gh + self.bias_hh
@@ -262,9 +264,10 @@ class GRUCell(RNNCellBase):
         else:
             h_prev = hx
 
-        assert self.weight_ih is not None and self.weight_hh is not None
-        gi = zero_torch.matmul(input, self.weight_ih.transpose(-2, -1))
-        gh = zero_torch.matmul(h_prev, self.weight_hh.transpose(-2, -1))
+        w_ih = _require_not_none(self.weight_ih)
+        w_hh = _require_not_none(self.weight_hh)
+        gi = zero_torch.matmul(input, w_ih.transpose(-2, -1))
+        gh = zero_torch.matmul(h_prev, w_hh.transpose(-2, -1))
         if self.bias_ih is not None and self.bias_hh is not None:
             gi = gi + self.bias_ih
             gh = gh + self.bias_hh

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import operator
@@ -9,10 +10,12 @@ import uuid
 from builtins import bool as _builtin_bool
 from builtins import float as _builtin_float
 from builtins import int as _builtin_int
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from types import EllipsisType
+
     from zero_torch.nn.module import RemovableHandle
 
 from ml_switcheroo_compiler import ops
@@ -50,7 +53,18 @@ from zero_torch._tensor_storage import (
 from zero_torch._tensor_storage import (
     _NumpyArrayProtocol as _NumpyArrayProtocol,
 )
-from zero_torch._tensor_views import _resolve_reshape_dims as _resolve_reshape_dims
+from zero_torch._tensor_views import (
+    SymbolicDim as SymbolicDim,
+)
+from zero_torch._tensor_views import (
+    _coerce_view_dim as _coerce_view_dim,
+)
+from zero_torch._tensor_views import (
+    _resolve_reshape_dims as _resolve_reshape_dims,
+)
+from zero_torch._tensor_views import (
+    _to_compiler_shape as _to_compiler_shape,
+)
 from zero_torch._types import (
     DTypeLike,
     NestedList,
@@ -61,6 +75,32 @@ from zero_torch._types import (
     TensorLike,
 )
 from zero_torch.tracing import ProxyTensor, _tracer
+
+
+def _ensure_compiler_mode() -> _builtin_bool:
+    """Ensures `config.eager_mode` is enabled whenever tracing is inactive.
+
+    Returns:
+        `True` if eager compiler execution is active, `False` when `_tracer.is_tracing`.
+    """
+    if _tracer.is_tracing:
+        return False
+    if not config.eager_mode:
+        config.eager_mode = True
+    return True
+
+
+_ensure_compiler_mode()
+
+
+@contextlib.contextmanager
+def _traced_mode_if_active() -> Iterator[None]:
+    """Yields an execution scope aligned with active compiler tracing state.
+
+    Yields:
+        Scoped execution context (`config.eager_mode` is `False` whenever `_tracer.is_tracing`).
+    """
+    yield
 
 
 def _to_constant_attr(val: OpArg | OpValue | _ArrayDataProtocol) -> AttributeValue:
@@ -118,12 +158,8 @@ def _to_tensor(
             except (ValueError, TypeError):
                 target_dt = x.dtype
             if target_dt != x.dtype:
-                return _SwitcherooTensor(
-                    data=x.data,
-                    config=_TensorConfig(
-                        shape=x.shape, dtype=target_dt, device=x.device
-                    ),
-                )
+                _ensure_compiler_mode()
+                return ops.cast(x, target_dt)
         return x
     if isinstance(x, ProxyTensor):
         dt = config.default_float_dtype
@@ -197,44 +233,53 @@ def _to_tensor(
         ):
             dt = config.default_float_dtype
 
-    if not config.eager_mode and _tracer.is_tracing:
+    if not _ensure_compiler_mode():
         out_id = str(uuid.uuid4())
+        comp_shape = _to_compiler_shape(shape)
         node = LogicalNode(
             id=out_id,
             op_type="Constant",
             attributes={"value": _to_constant_attr(x)},
-            shape_metadata=shape,
+            shape_metadata=comp_shape,
         )
         _tracer.add_node(node)
-        pt = ProxyTensor(id=out_id, shape=shape, dtype=dt.value)
+        pt = ProxyTensor(id=out_id, shape=comp_shape, dtype=dt.value)
         return _SwitcherooTensor(
             data=pt,
-            config=_TensorConfig(shape=shape, dtype=dt, device=config.default_device),
+            config=_TensorConfig(
+                shape=comp_shape, dtype=dt, device=config.default_device
+            ),
         )
 
-    if config.eager_mode and not isinstance(x, (_ArrayDataProtocol, ProxyTensor)):
-        try:
-            return ops.array(x, dtype=dt)
-        except (
-            RuntimeError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            KeyError,
-            IndexError,
-            ImportError,
-            NotImplementedError,
-        ):
-            pass
+    if isinstance(x, _ArrayDataProtocol):
+        if isinstance(x, _NumpyArrayProtocol):
+            return ops.asarray(x, dtype=dt)
+        return ops.asarray(x.tolist(), dtype=dt)
 
-    payload: OpArg | OpValue | _ArrayDataProtocol = (
-        _flatten_nested(x) if isinstance(x, (list, tuple)) else x
-    )
-
-    return _SwitcherooTensor(
-        data=payload,
-        config=_TensorConfig(shape=shape, dtype=dt, device=config.default_device),
-    )
+    try:
+        return ops.array(x, dtype=dt)
+    except (
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        IndexError,
+        ImportError,
+        NotImplementedError,
+    ):
+        flat_vals: list[Scalar] = (
+            _flatten_nested(x)
+            if isinstance(x, (list, tuple))
+            else ([x] if isinstance(x, (int, float, bool, complex)) else [])
+        )
+        total = functools.reduce(operator.mul, shape, 1) if shape else 1
+        pad_fill: Scalar = (
+            False if dt == DType.bool else (0 if "int" in dt.value else 0.0)
+        )
+        flat_vals = (flat_vals + [pad_fill] * max(0, total - len(flat_vals)))[:total]
+        flat_arr = ops.array(flat_vals, dtype=dt)
+        return ops.shape.api.reshape(flat_arr, shape)
 
 
 def _wrap(
@@ -454,12 +499,15 @@ class Tensor:
 
     @property
     def shape(self) -> tuple[int, ...]:
-        """Gets the shape of the tensor.
+        """Gets the shape of the tensor, preserving symbolic dimensions via `SymbolicDim`.
 
         Returns:
-            Tuple of dimension sizes.
+            Tuple of dimension sizes (`int` or `SymbolicDim`).
         """
-        return tuple(_builtin_int(str(s)) if s else 0 for s in self._tensor.shape)
+        return tuple(
+            _coerce_view_dim(s) if s is not None and s != "" else 0
+            for s in self._tensor.shape
+        )
 
     @property
     def dtype(self) -> DType:
@@ -591,7 +639,10 @@ class Tensor:
         """
         _ = force
         res = self._tensor.numpy()
-        assert isinstance(res, _NumpyArrayProtocol)
+        if not isinstance(res, _NumpyArrayProtocol):
+            raise TypeError(
+                f"Expected NumPy array protocol from tensor.numpy(), got {type(res).__name__}"
+            )
         return res
 
     def backward(
@@ -854,6 +905,12 @@ class Tensor:
         Returns:
             Boolean comparison tensor.
         """
+        if _tracer.is_tracing:
+            from .autograd.math_ops import _emit_traced_comparison_onnx
+
+            return _emit_traced_comparison_onnx(
+                "Less", _to_tensor(self), _to_tensor(other)
+            )
         return _wrap(ops.less(_to_tensor(self), _to_tensor(other)))
 
     def __gt__(self, other: TensorLike) -> Tensor:
@@ -865,6 +922,12 @@ class Tensor:
         Returns:
             Boolean comparison tensor.
         """
+        if _tracer.is_tracing:
+            from .autograd.math_ops import _emit_traced_comparison_onnx
+
+            return _emit_traced_comparison_onnx(
+                "Greater", _to_tensor(self), _to_tensor(other)
+            )
         return _wrap(ops.greater(_to_tensor(self), _to_tensor(other)))
 
     def __le__(self, other: TensorLike) -> Tensor:
@@ -876,6 +939,12 @@ class Tensor:
         Returns:
             Boolean comparison tensor.
         """
+        if _tracer.is_tracing:
+            from .autograd.math_ops import _emit_traced_comparison_onnx
+
+            return _emit_traced_comparison_onnx(
+                "LessOrEqual", _to_tensor(self), _to_tensor(other)
+            )
         return _wrap(ops.less_equal(_to_tensor(self), _to_tensor(other)))
 
     def __ge__(self, other: TensorLike) -> Tensor:
@@ -887,6 +956,12 @@ class Tensor:
         Returns:
             Boolean comparison tensor.
         """
+        if _tracer.is_tracing:
+            from .autograd.math_ops import _emit_traced_comparison_onnx
+
+            return _emit_traced_comparison_onnx(
+                "GreaterOrEqual", _to_tensor(self), _to_tensor(other)
+            )
         return _wrap(ops.greater_equal(_to_tensor(self), _to_tensor(other)))
 
     def __eq__(self, other: OpArg) -> Tensor:
@@ -900,6 +975,12 @@ class Tensor:
         """
         if other is None or isinstance(other, str):
             return Tensor(False, dtype="bool")
+        if _tracer.is_tracing:
+            from .autograd.math_ops import _emit_traced_comparison_onnx
+
+            return _emit_traced_comparison_onnx(
+                "Equal", _to_tensor(self), _to_tensor(other)
+            )
         return _wrap(ops.equal(_to_tensor(self), _to_tensor(other)))
 
     def __ne__(self, other: OpArg) -> Tensor:
@@ -913,7 +994,111 @@ class Tensor:
         """
         if other is None or isinstance(other, str):
             return Tensor(True, dtype="bool")
+        if _tracer.is_tracing:
+            from .autograd.math_ops import (
+                _emit_traced_comparison_onnx,
+                _emit_traced_unary_onnx,
+            )
+
+            eq_t = _emit_traced_comparison_onnx(
+                "Equal", _to_tensor(self), _to_tensor(other)
+            )
+            return _emit_traced_unary_onnx("Not", eq_t._tensor)
         return _wrap(ops.not_equal(_to_tensor(self), _to_tensor(other)))
+
+    def __and__(self, other: TensorLike) -> Tensor:
+        """Computes element-wise logical/bitwise AND `self & other`.
+
+        Args:
+            other: Right-hand boolean or integer tensor/scalar.
+
+        Returns:
+            Element-wise AND tensor.
+        """
+        other_t = _to_tensor(other)
+        if self.dtype == DType.bool or other_t.dtype == DType.bool:
+            return _wrap(ops.logical_and(_to_tensor(self), other_t))
+        return _wrap(ops.bitwise_and(_to_tensor(self), other_t))
+
+    def __rand__(self, other: TensorLike) -> Tensor:
+        """Computes reverse element-wise logical/bitwise AND `other & self`.
+
+        Args:
+            other: Left-hand boolean or integer tensor/scalar.
+
+        Returns:
+            Element-wise AND tensor.
+        """
+        other_t = _to_tensor(other)
+        if self.dtype == DType.bool or other_t.dtype == DType.bool:
+            return _wrap(ops.logical_and(other_t, _to_tensor(self)))
+        return _wrap(ops.bitwise_and(other_t, _to_tensor(self)))
+
+    def __or__(self, other: TensorLike) -> Tensor:
+        """Computes element-wise logical/bitwise OR `self | other`.
+
+        Args:
+            other: Right-hand boolean or integer tensor/scalar.
+
+        Returns:
+            Element-wise OR tensor.
+        """
+        other_t = _to_tensor(other)
+        if self.dtype == DType.bool or other_t.dtype == DType.bool:
+            return _wrap(ops.logical_or(_to_tensor(self), other_t))
+        return _wrap(ops.bitwise_or(_to_tensor(self), other_t))
+
+    def __ror__(self, other: TensorLike) -> Tensor:
+        """Computes reverse element-wise logical/bitwise OR `other | self`.
+
+        Args:
+            other: Left-hand boolean or integer tensor/scalar.
+
+        Returns:
+            Element-wise OR tensor.
+        """
+        other_t = _to_tensor(other)
+        if self.dtype == DType.bool or other_t.dtype == DType.bool:
+            return _wrap(ops.logical_or(other_t, _to_tensor(self)))
+        return _wrap(ops.bitwise_or(other_t, _to_tensor(self)))
+
+    def __xor__(self, other: TensorLike) -> Tensor:
+        """Computes element-wise logical/bitwise XOR `self ^ other`.
+
+        Args:
+            other: Right-hand boolean or integer tensor/scalar.
+
+        Returns:
+            Element-wise XOR tensor.
+        """
+        other_t = _to_tensor(other)
+        if self.dtype == DType.bool or other_t.dtype == DType.bool:
+            return _wrap(ops.logical_xor(_to_tensor(self), other_t))
+        return _wrap(ops.bitwise_xor(_to_tensor(self), other_t))
+
+    def __rxor__(self, other: TensorLike) -> Tensor:
+        """Computes reverse element-wise logical/bitwise XOR `other ^ self`.
+
+        Args:
+            other: Left-hand boolean or integer tensor/scalar.
+
+        Returns:
+            Element-wise XOR tensor.
+        """
+        other_t = _to_tensor(other)
+        if self.dtype == DType.bool or other_t.dtype == DType.bool:
+            return _wrap(ops.logical_xor(other_t, _to_tensor(self)))
+        return _wrap(ops.bitwise_xor(other_t, _to_tensor(self)))
+
+    def __invert__(self) -> Tensor:
+        """Computes element-wise logical/bitwise NOT `~self`.
+
+        Returns:
+            Element-wise inverted tensor.
+        """
+        if self.dtype == DType.bool:
+            return _wrap(ops.logical_not(_to_tensor(self)))
+        return _wrap(ops.bitwise_not(_to_tensor(self)))
 
     def __len__(self) -> int:
         """Returns the size of the first dimension of the tensor.
@@ -960,11 +1145,20 @@ class Tensor:
             return [self]
         norm_dim = dim if dim >= 0 else len(shape) + dim
         dim_size = shape[norm_dim]
-        if dim_size == 0 or dim_size % chunks == 0:
-            return list(zero_torch.split(self, chunks, axis=dim))
-        chunk_size = math.ceil(dim_size / chunks)
-        indices = list(range(chunk_size, dim_size, chunk_size))
-        return list(zero_torch.split(self, indices, axis=dim))
+        if isinstance(dim_size, SymbolicDim):
+            sym_sections = [1] * chunks
+            return list(zero_torch.split(self, sym_sections, dim=norm_dim))
+        raw_dim = _builtin_int(dim_size)
+        if raw_dim == 0:
+            return [self for _ in range(chunks)]
+        chunk_size = math.ceil(raw_dim / chunks)
+        sizes: list[_builtin_int] = []
+        offset = 0
+        while offset < raw_dim:
+            step = min(chunk_size, raw_dim - offset)
+            sizes.append(step)
+            offset += step
+        return list(zero_torch.split(self, sizes, dim=norm_dim))
 
     def sum(
         self,
@@ -983,11 +1177,9 @@ class Tensor:
             Reduced sum tensor.
         """
         _ = dtype
-        from zero_torch.autograd.math_ops import SumBackward
-
         if dim is None:
-            return SumBackward.apply(self)
-        return SumBackward.apply(self, axis=dim, keepdims=keepdim)
+            return zero_torch.sum(self)
+        return zero_torch.sum(self, axis=dim, keepdims=keepdim)
 
     def mean(
         self,
@@ -1036,46 +1228,46 @@ class Tensor:
         self,
         index: _builtin_int
         | SliceIndexType
+        | EllipsisType
         | Tensor
-        | tuple[_builtin_int | SliceIndexType | Tensor | None, ...],
+        | tuple[_builtin_int | SliceIndexType | EllipsisType | Tensor | None, ...]
+        | None,
     ) -> Tensor:
-        """Indexes or slices the tensor.
+        """Indexes or slices the tensor (supporting N-D slicing, `Ellipsis`, `None`, step slices, and `Tensor` indices).
 
         Args:
-            index: Integer, slice, tensor, or tuple of indices.
+            index: Integer, slice, `Ellipsis`, `None`, tensor, or tuple of indices.
 
         Returns:
             Indexed or sliced tensor.
         """
         if len(self.shape) == 0:
             raise IndexError("invalid index of a 0-dim tensor")
-        if self.requires_grad:
+        _ensure_compiler_mode()
+        if not _tracer.is_tracing and self.requires_grad:
             from zero_torch.autograd.math_ops import SliceBackward
 
             return SliceBackward.apply(self, index)
-        if not isinstance(self._tensor.data, list):
-            if isinstance(index, Tensor):
-                return _wrap(self._tensor[index._tensor])
-            if isinstance(index, tuple):
-                norm_tuple = tuple(
-                    k._tensor if isinstance(k, Tensor) else k for k in index
-                )
-                return _wrap(self._tensor[norm_tuple])
-            return _wrap(self._tensor[index])
-        if isinstance(index, (_builtin_int, slice)):
-            return Tensor(self._tensor.data[index], dtype=self.dtype)
-        return self
+        if isinstance(index, Tensor):
+            return _wrap(self._tensor[index._tensor])
+        if isinstance(index, tuple):
+            norm_tuple = tuple(k._tensor if isinstance(k, Tensor) else k for k in index)
+            return _wrap(self._tensor[norm_tuple])
+        return _wrap(self._tensor[index])
 
     def numel(self) -> _builtin_int:
         """Returns the total number of elements in the tensor.
 
         Returns:
-            Total element count.
+            Total element count (or `SymbolicDim` when dimensions are symbolic).
         """
         shape = self.shape
         if not shape:
             return 1
-        return functools.reduce(operator.mul, shape, 1)
+        acc: _builtin_int = 1
+        for dim in shape:
+            acc = dim * acc if isinstance(dim, SymbolicDim) else acc * dim
+        return acc
 
     def abs(self) -> Tensor:
         """Applies `abs` on the tensor.
@@ -1925,11 +2117,11 @@ class Tensor:
         Returns:
             Result of `argsort`.
         """
-        _ = (
-            dim,
-            descending,
+        return zero_torch.argsort(
+            self,
+            dim=dim,
+            descending=descending,
         )
-        return Tensor(self, requires_grad=self.requires_grad, dtype=self.dtype)
 
     def argwhere(self) -> Tensor:
         """Applies `argwhere` on the tensor.
@@ -3822,20 +4014,16 @@ class Tensor:
         return zero_torch.frexp(self)
 
     def gather(self, dim: OpArg = None, index: OpArg = None) -> Tensor:
-        """Applies `gather` on the tensor.
+        """Gathers values along axis `dim` at coordinates specified by `index`.
 
         Args:
-            dim: Parameter `dim`.
-            index: Parameter `index`.
+            dim: Axis along which to index.
+            index: Integer index tensor.
 
         Returns:
-            Result of `gather`.
+            Gathered tensor with the same shape as `index`.
         """
-        _ = (
-            dim,
-            index,
-        )
-        return Tensor(self, requires_grad=self.requires_grad, dtype=self.dtype)
+        return zero_torch.gather(self, dim=dim, index=index)
 
     def gcd(self, other: OpArg = None) -> Tensor:
         """Applies `gcd` on the tensor.
@@ -4468,20 +4656,16 @@ class Tensor:
         return self
 
     def index_select(self, dim: OpArg = None, index: OpArg = None) -> Tensor:
-        """Applies `index_select` on the tensor.
+        """Selects slices along dimension `dim` using 1-D integer `index`.
 
         Args:
-            dim: Parameter `dim`.
-            index: Parameter `index`.
+            dim: Dimension in which to index.
+            index: 1-D tensor containing indices to select.
 
         Returns:
-            Result of `index_select`.
+            Indexed tensor.
         """
-        _ = (
-            dim,
-            index,
-        )
-        return Tensor(self, requires_grad=self.requires_grad, dtype=self.dtype)
+        return zero_torch.index_select(self, dim=dim, index=index)
 
     def indices(self) -> Tensor:
         """Applies `indices` on the tensor.
@@ -7739,20 +7923,22 @@ class Tensor:
         return self
 
     def split(self, split_size: OpArg = None, dim: OpArg = None) -> list[Tensor]:
-        """Applies `split` on the tensor.
+        """Splits the tensor into chunks along `dim`.
 
         Args:
-            split_size: Parameter `split_size`.
-            dim: Parameter `dim`.
+            split_size: Size of a single chunk or sequence of sizes for each chunk.
+            dim: Dimension along which to split the tensor.
 
         Returns:
-            Result of `split`.
+            List of split tensors.
         """
-        _ = (
-            split_size,
-            dim,
+        eff_dim = _builtin_int(dim) if isinstance(dim, _builtin_int) else 0
+        eff_size: OpArg = (
+            split_size
+            if split_size is not None
+            else (self.shape[eff_dim] if self.shape else 1)
         )
-        return [Tensor(self)]
+        return list(zero_torch.split(self, eff_size, dim=eff_dim))
 
     def split_with_sizes(
         self, split_sizes: OpArg = None, dim: OpArg = None
@@ -8311,11 +8497,12 @@ class Tensor:
             if args and isinstance(args[0], (str, DType))
             else kwargs.get("dtype")
         )
-        return (
-            _wrap(_to_tensor(self, dtype=dt))
-            if isinstance(dt, (str, DType))
-            else Tensor(self, requires_grad=self.requires_grad)
-        )
+        if isinstance(dt, (str, DType)):
+            target_dt = dt if isinstance(dt, DType) else DType(dt)
+            if self.dtype == target_dt:
+                return self
+            return _wrap(_to_tensor(self, dtype=target_dt))
+        return Tensor(self, requires_grad=self.requires_grad)
 
     def to_dense(self, dtype: OpArg = None, masked_grad: OpArg = None) -> Tensor:
         """Applies `to_dense` on the tensor.

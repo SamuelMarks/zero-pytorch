@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, TypedDict, Union
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, Union
 
 from ml_switcheroo_compiler.core.device import Device
 from ml_switcheroo_compiler.core.dtype import DType
@@ -149,6 +149,26 @@ ModuleDictArg: TypeAlias = "Mapping[str, Module] | Iterable[tuple[str, Module]] 
 ParamDictArg: TypeAlias = (
     "Mapping[str, Parameter] | Iterable[tuple[str, Parameter]] | None"
 )
+
+_ReqT = TypeVar("_ReqT")
+
+
+def _require_not_none(
+    val: _ReqT | None, detail: str = "Expected initialized value, got None"
+) -> _ReqT:
+    """Narrow an optional value to `_ReqT`, raising `RuntimeError` if `val is None`.
+
+    Args:
+        val: Optional candidate value.
+        detail: Error message raised when `val is None`.
+
+    Returns:
+        Non-None value of type `_ReqT`.
+    """
+    if val is None:
+        raise RuntimeError(detail)
+    return val
+
 
 __all__ = [
     "CollateValue",

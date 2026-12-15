@@ -21,6 +21,7 @@ from scripts import (
     check_api_snapshots,
     check_compliance,
     check_dependencies,
+    check_function_coverage,
     check_typing_and_docs,
     lint_typing,
     update_badges,
@@ -1139,3 +1140,198 @@ def test_version_packaging_and_ci_configuration() -> None:
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "*-py3-none-any.whl" in ci_text
     assert "gh release" in ci_text
+    assert "python -m build --no-isolation" in ci_text
+
+    precommit_text = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "python3 -m build --no-isolation" in precommit_text
+    assert "$PWD/.venv/bin:$PATH" in precommit_text
+
+
+def test_check_function_coverage_complete(tmp_path: Path) -> None:
+    """Covers 100% of functions, lines, and branches in `scripts/check_function_coverage.py`.
+
+    Args:
+        tmp_path: Temporary directory path fixture.
+    """
+    sample_py = tmp_path / "mod_sample.py"
+    sample_py.write_text(
+        NL.join(
+            [
+                '"""Sample module."""',
+                "import typing",
+                "from typing import Protocol, TYPE_CHECKING, overload",
+                "if TYPE_CHECKING:",
+                "    def tc_only() -> int:",
+                "        return 1",
+                "if not TYPE_CHECKING:",
+                "    def not_tc_only() -> int:",
+                "        return 2",
+                "class ProtoA(Protocol):",
+                "    def p_ellipsis(self) -> int:",
+                '        """Doc."""',
+                "        ...",
+                "    def p_doc_only(self) -> int:",
+                '        """Doc only."""',
+                "class ProtoB(typing.Protocol):",
+                "    def p_concrete(self) -> int:",
+                "        return 7",
+                "class Concrete:",
+                "    def method(self) -> int:",
+                '        """Doc."""',
+                "        return 42",
+                "@overload",
+                "def ov(x: int) -> int: ...",
+                "@typing.overload",
+                "def ov(x: str) -> str: ...",
+                "def ov(x: int | str) -> int | str:",
+                "    if isinstance(x, int):",
+                "        return x + 1",
+                "    return x",
+                "X_CONST = 10",
+            ]
+        )
+        + NL,
+        encoding="utf-8",
+    )
+    parsed = ast.parse(sample_py.read_text(encoding="utf-8"))
+    funcs = check_function_coverage._collect_executable_functions(parsed)
+    qualnames = [q for q, _, _ in funcs]
+    assert qualnames == ["ProtoB.p_concrete", "Concrete.method", "ov"]
+
+    assert (
+        check_function_coverage._extract_int_set(
+            {"missing_lines": "bad"}, "missing_lines"
+        )
+        == set()
+    )
+    assert check_function_coverage._extract_int_set(
+        {"executed_lines": [1, True, 3]}, "executed_lines"
+    ) == {1, 3}
+
+    # Valid 100% coverage payload (including non-existent file skip branch & non-mapping entry)
+    ok_cov = tmp_path / "cov_ok.json"
+    ok_payload: dict[str, check_function_coverage.JsonValue] = {
+        "files": {
+            str(sample_py): {
+                "executed_lines": list(range(1, 35)),
+                "missing_lines": [],
+                "missing_branches": [],
+            },
+            "ghost_missing.py": {
+                "executed_lines": [1],
+                "missing_lines": [],
+                "missing_branches": [],
+            },
+            "non_mapping_entry": "ignored",
+        },
+        "totals": {"percent_covered": 100.0},
+    }
+    ok_cov.write_text(json.dumps(ok_payload), encoding="utf-8")
+    assert (
+        check_function_coverage.verify_coverage_data(ok_payload, repo_root=tmp_path)
+        == []
+    )
+    assert check_function_coverage.main(["--coverage-json", str(ok_cov)]) == 0
+
+    # Failing coverage payload (missing lines, missing branches, uncovered function, < 100% total)
+    bad_cov = tmp_path / "cov_bad.json"
+    bad_payload: dict[str, check_function_coverage.JsonValue] = {
+        "files": {
+            "mod_sample.py": {
+                "executed_lines": [1],
+                "missing_lines": [22, 29],
+                "missing_branches": [[28, 30]],
+            }
+        },
+        "totals": {"percent_covered": 75.0},
+    }
+    bad_cov.write_text(json.dumps(bad_payload), encoding="utf-8")
+    errs = check_function_coverage.verify_coverage_data(bad_payload, repo_root=tmp_path)
+    assert len(errs) >= 4
+    assert check_function_coverage.main(["--coverage-json", str(bad_cov)]) == 1
+
+    # Empty files mapping
+    assert check_function_coverage.verify_coverage_data({"files": {}}) == [
+        "No measured files found in coverage report."
+    ]
+    # Totals not a mapping & percent_covered non-numeric branches
+    assert (
+        check_function_coverage.verify_coverage_data(
+            {
+                "files": {"ghost.py": {"executed_lines": [1], "missing_lines": []}},
+                "totals": "none",
+            },
+            repo_root=tmp_path,
+        )
+        == []
+    )
+    assert (
+        check_function_coverage.verify_coverage_data(
+            {
+                "files": {"ghost.py": {"executed_lines": [1], "missing_lines": []}},
+                "totals": {"percent_covered": "n/a"},
+            },
+            repo_root=tmp_path,
+        )
+        == []
+    )
+
+    # Bad JSON root (list instead of dict) via file path
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[1, 2]", encoding="utf-8")
+    assert check_function_coverage.main(["--coverage-json", str(list_json)]) == 1
+
+    # Subprocess export branches (success, non-dict JSON, and non-zero returncode)
+    def ok_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Writes a valid JSON object to `-o` target path and returns exit code 0.
+
+        Args:
+            cmd: Subprocess command list.
+
+        Returns:
+            CompletedProcess with exit code 0.
+        """
+        out_path = Path(cmd[-1])
+        out_path.write_text(json.dumps(ok_payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    gen_ok = check_function_coverage._load_or_generate_coverage_json(
+        None, runner_fn=ok_runner
+    )
+    assert "files" in gen_ok
+
+    def list_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Writes a JSON list to `-o` target path to exercise root-dict validation.
+
+        Args:
+            cmd: Subprocess command list.
+
+        Returns:
+            CompletedProcess with exit code 0.
+        """
+        Path(cmd[-1]).write_text("[1]", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(RuntimeError):
+        check_function_coverage._load_or_generate_coverage_json(
+            None, runner_fn=list_runner
+        )
+
+    def fail_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Simulates a failed `coverage json` subprocess invocation.
+
+        Args:
+            cmd: Subprocess command list.
+
+        Returns:
+            CompletedProcess with exit code 1.
+        """
+        os_path = Path(cmd[-1])
+        if os_path.exists():
+            os_path.unlink()
+        return subprocess.CompletedProcess(cmd, 1, "", "no .coverage data")
+
+    with pytest.raises(RuntimeError):
+        check_function_coverage._load_or_generate_coverage_json(
+            None, runner_fn=fail_runner
+        )

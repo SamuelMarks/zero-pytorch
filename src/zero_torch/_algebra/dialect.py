@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Union
 
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
@@ -38,9 +39,23 @@ from ml_switcheroo_ir import (
     is_non_bool_int,
 )
 
+from zero_torch._types import Scalar, _require_not_none
+from zero_torch.nn.functional_norm import _FUNCTIONAL_BUFFER_UPDATES
 from zero_torch.nn.linear import Linear
 from zero_torch.nn.module import Module
 from zero_torch.tensor import Tensor
+
+if TYPE_CHECKING:
+    from typing import TypeAlias
+
+_ModuleOutputTree: TypeAlias = Union[
+    Tensor,
+    SwitcherooTensor,
+    Scalar,
+    Sequence["_ModuleOutputTree"],
+    Mapping[str, "_ModuleOutputTree"],
+    None,
+]
 
 _CANONICAL_TORCH_DTYPE_MAP: dict[str, CompilerDType] = {
     "float64": CompilerDType.float64,
@@ -342,14 +357,78 @@ ZERO_TORCH_RNG_WITNESS: RNGDisciplineWitness[TorchGeneratorSeed] = RNGDiscipline
 )
 
 
+def _flatten_tensor_tree_node(
+    node: TensorTree,
+    prefix: str,
+    out: dict[str, SwitcherooTensor],
+) -> None:
+    """Recursively flattens an arbitrary nested `TensorTree` into dotted `dict[str, SwitcherooTensor]` entries.
+
+    Args:
+        node: Current `TensorTree` leaf, `Mapping`, or `Sequence`.
+        prefix: Dotted hierarchical key prefix accumulated from ancestors.
+        out: Destination flat dictionary mapping dotted names to compiler `SwitcherooTensor` leaves.
+    """
+    if isinstance(node, SwitcherooTensor):
+        out[prefix] = node
+        return
+    if isinstance(node, Mapping):
+        for k, child in node.items():
+            child_key = f"{prefix}.{k}" if prefix else str(k)
+            _flatten_tensor_tree_node(child, child_key, out)
+        return
+    for idx, child in enumerate(node):
+        child_key = f"{prefix}.{idx}" if prefix else str(idx)
+        _flatten_tensor_tree_node(child, child_key, out)
+
+
+def _unflatten_like_tensor_tree(
+    template: TensorTree,
+    flat_values: Mapping[str, SwitcherooTensor],
+    prefix: str = "",
+) -> TensorTree:
+    """Rebuilds a `TensorTree` structurally isomorphic to `template` populated from `flat_values`.
+
+    Args:
+        template: Reference `TensorTree` defining the output nesting structure.
+        flat_values: Flat dotted-path mapping of updated `SwitcherooTensor` leaves.
+        prefix: Current dotted key prefix.
+
+    Returns:
+        Updated `TensorTree` matching the nesting structure of `template`.
+    """
+    if isinstance(template, SwitcherooTensor):
+        return flat_values.get(prefix, template)
+    if isinstance(template, Mapping):
+        return {
+            str(k): _unflatten_like_tensor_tree(
+                child, flat_values, f"{prefix}.{k}" if prefix else str(k)
+            )
+            for k, child in template.items()
+        }
+    if isinstance(template, tuple):
+        return tuple(
+            _unflatten_like_tensor_tree(
+                child, flat_values, f"{prefix}.{idx}" if prefix else str(idx)
+            )
+            for idx, child in enumerate(template)
+        )
+    return [
+        _unflatten_like_tensor_tree(
+            child, flat_values, f"{prefix}.{idx}" if prefix else str(idx)
+        )
+        for idx, child in enumerate(template)
+    ]
+
+
 def _extract_flat_tensor_dict(
     tree: TensorTree,
     subsystem: str,
 ) -> Result[CompilerDomainError, dict[str, SwitcherooTensor]]:
-    """Validate and extract a flat `dict[str, SwitcherooTensor]` from a `TensorTree` mapping.
+    """Validate and flatten a flat or nested `TensorTree` mapping into `dict[str, SwitcherooTensor]`.
 
     Args:
-        tree: Candidate `TensorTree` expected to map parameter/buffer keys to `SwitcherooTensor`.
+        tree: Candidate `TensorTree` mapping flat or hierarchical parameter/buffer keys to leaves.
         subsystem: Diagnostic subsystem label.
 
     Returns:
@@ -360,21 +439,74 @@ def _extract_flat_tensor_dict(
             InvariantViolationFault(
                 subsystem=subsystem,
                 invariant="expected_mapping_tensor_tree",
-                context=f"Expected Mapping[str, Tensor], got {type(tree).__name__}",
+                context=f"Expected Mapping[str, TensorTree], got {type(tree).__name__}",
             )
         )
     extracted: dict[str, SwitcherooTensor] = {}
-    for key, val in tree.items():
-        if not isinstance(val, SwitcherooTensor):
+    _flatten_tensor_tree_node(tree, "", extracted)
+    return Ok(extracted)
+
+
+def _project_module_output_tree(
+    raw_out: _ModuleOutputTree,
+) -> Result[CompilerDomainError, TensorTree]:
+    """Converts a `zero_torch.nn.Module` forward output tree into a canonical `TensorTree`.
+
+    Supports single `Tensor`s, nested `tuple`/`list`s (dropping auxiliary `None` slots such as
+    `MultiheadAttention(..., need_weights=False)` returning `(attn_output, None)`), and nested `Mapping`s.
+
+    Args:
+        raw_out: Raw output returned by `Module.__call__`.
+
+    Returns:
+        `Ok(TensorTree)` or `Err(InvariantViolationFault)`.
+    """
+    if isinstance(raw_out, Tensor):
+        return Ok(raw_out._tensor)
+    if isinstance(raw_out, SwitcherooTensor):
+        return Ok(raw_out)
+    if isinstance(raw_out, Mapping):
+        if not raw_out:
             return Err(
                 InvariantViolationFault(
-                    subsystem=subsystem,
-                    invariant="expected_tensor_leaf",
-                    context=f"Key {key!r} did not hold a compiler Tensor leaf",
+                    subsystem="zero_torch.functionalize.forward",
+                    invariant="non_empty_mapping_forward_output",
+                    context="Module forward returned an empty mapping",
                 )
             )
-        extracted[str(key)] = val
-    return Ok(extracted)
+        mapped_out: dict[str, TensorTree] = {}
+        for k, child in raw_out.items():
+            c_res = _project_module_output_tree(child)
+            if isinstance(c_res, Err):
+                return c_res
+            mapped_out[str(k)] = c_res.value
+        return Ok(mapped_out)
+    if isinstance(raw_out, (tuple, list)):
+        non_none = [elem for elem in raw_out if elem is not None]
+        if not non_none:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.functionalize.forward",
+                    invariant="non_empty_sequence_forward_output",
+                    context="Module forward returned an empty or all-None sequence",
+                )
+            )
+        seq_out: list[TensorTree] = []
+        for elem in non_none:
+            e_res = _project_module_output_tree(elem)
+            if isinstance(e_res, Err):
+                return e_res
+            seq_out.append(e_res.value)
+        if isinstance(raw_out, tuple):
+            return Ok(tuple(seq_out))
+        return Ok(seq_out)
+    return Err(
+        InvariantViolationFault(
+            subsystem="zero_torch.functionalize.forward",
+            invariant="tensor_tree_forward_output",
+            context=f"Unsupported Module forward output type {type(raw_out).__name__}",
+        )
+    )
 
 
 def functionalize_torch_module(
@@ -476,30 +608,26 @@ def functionalize_torch_module(
         if isinstance(rebuilt_res, Err):
             return rebuilt_res
         rebuilt_mod = rebuilt_res.value
-        with EagerMode():
+        buf_updates: dict[int, Tensor] = {}
+        tok = _FUNCTIONAL_BUFFER_UPDATES.set(buf_updates)
+        try:
             torch_inputs = tuple(Tensor(inp) for inp in inputs)
-            raw_out = rebuilt_mod(*torch_inputs)
-        out_tree: TensorTree
-        if isinstance(raw_out, Tensor):
-            out_tree = raw_out._tensor
-        elif isinstance(raw_out, tuple) and all(
-            isinstance(elem, Tensor) for elem in raw_out
-        ):
-            out_tree = tuple(
-                elem._tensor for elem in raw_out if isinstance(elem, Tensor)
+            raw_out: _ModuleOutputTree = rebuilt_mod(*torch_inputs)
+        finally:
+            _FUNCTIONAL_BUFFER_UPDATES.reset(tok)
+        out_res = _project_module_output_tree(raw_out)
+        if isinstance(out_res, Err):
+            return out_res
+        updated_flat_buffers: dict[str, SwitcherooTensor] = {
+            name: (
+                buf_updates[id(buf)]._tensor if id(buf) in buf_updates else buf._tensor
             )
-        else:
-            return Err(
-                InvariantViolationFault(
-                    subsystem="zero_torch.functionalize.forward",
-                    invariant="tensor_or_tuple_forward_output",
-                    context=f"Unsupported Module forward output type {type(raw_out).__name__}",
-                )
-            )
-        updated_buffers: dict[str, SwitcherooTensor] = {
-            name: buf._tensor for name, buf in rebuilt_mod.named_buffers()
+            for name, buf in rebuilt_mod.named_buffers()
         }
-        return Ok((out_tree, updated_buffers))
+        updated_buffers = _unflatten_like_tensor_tree(
+            buffers_tree, updated_flat_buffers
+        )
+        return Ok((out_res.value, updated_buffers))
 
     return Ok(
         FunctionalizedModule(
@@ -589,9 +717,8 @@ def build_default_torch_dialect_samples() -> DialectLawSamples[
         t_b = Tensor([10, 20, 30], dtype=CompilerDType.int32)
 
         linear_mod = Linear(2, 2, bias=True)
-        assert linear_mod.weight is not None and linear_mod.bias is not None
-        linear_mod.weight.copy_(Tensor([[0.5, -1.0], [1.5, 2.0]]))
-        linear_mod.bias.copy_(Tensor([0.25, -0.25]))
+        _require_not_none(linear_mod.weight).copy_(Tensor([[0.5, -1.0], [1.5, 2.0]]))
+        _require_not_none(linear_mod.bias).copy_(Tensor([0.25, -0.25]))
         linear_mod.register_buffer("step_count", Tensor([1], dtype=CompilerDType.int32))
 
     return DialectLawSamples(

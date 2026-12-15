@@ -2,13 +2,34 @@
 
 from __future__ import annotations
 
+import builtins
 from builtins import bool as _builtin_bool
 from builtins import float as _builtin_float
 from builtins import int as _builtin_int
+from builtins import range as _builtin_range
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Literal, TypeVar, overload
 
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.ops.base import get_op
 
 import zero_torch
+from zero_torch._algebra.pipeline import (
+    CompiledTorchModule,
+    VariadicTorchCallable,
+    compile_torch_target,
+)
+from zero_torch.nn.module import Module
+from zero_torch.tensor import (
+    _ensure_compiler_mode,
+    _to_tensor,
+    _traced_mode_if_active,
+    _wrap,
+)
+from zero_torch.tracing import _tracer
+
+if TYPE_CHECKING:
+    from zero_torch._algebra.pipeline import CompileCallableSpec
 from zero_torch._ops_blas import (
     _addbmm_impl,
     _addmv_impl,
@@ -1166,15 +1187,20 @@ def argsort(
     Returns:
         Result of `torch.argsort`.
     """
-    _ = (
-        input,
-        dim,
-        descending,
-        stable,
-        args,
-        kwargs,
+    _ = (stable, args, kwargs)
+    t_in = _as_tensor(input)
+    if len(t_in.shape) == 0:
+        return zero_torch.zeros((), dtype=DType.int64)
+    ax = (
+        _builtin_int(dim)
+        if isinstance(dim, _builtin_int) and not isinstance(dim, _builtin_bool)
+        else -1
     )
-    return _as_tensor(input)
+    target = -t_in if _builtin_bool(descending) else t_in
+    _ensure_compiler_mode()
+    with _traced_mode_if_active():
+        res = get_op("Argsort")()(target._tensor, axis=ax)
+    return _wrap(_to_tensor(res, dtype=DType.int64))
 
 
 def argwhere(input: OpArg = None, *args: OpArg, **kwargs: OpArg) -> Tensor:
@@ -3059,8 +3085,87 @@ def combinations(
     )
 
 
+_CompileModT = TypeVar("_CompileModT", bound=Module)
+
+
+@overload
 def compile(
-    model: OpArg = None,
+    model: _CompileModT,
+    fullgraph: OpArg = None,
+    dynamic: OpArg = None,
+    backend: OpArg = None,
+    isolate_recompiles: OpArg = None,
+    recompile_limit: OpArg = None,
+    disable: Literal[False] = False,
+    name: str | None = None,
+    options: OpArg = None,
+    mode: OpArg = None,
+    dynamic_shapes: OpArg = None,
+    *args: OpArg,
+    **kwargs: OpArg,
+) -> CompiledTorchModule:
+    """Compiles an `nn.Module` into a `CompiledTorchModule`.
+
+    Args:
+        model: Target module.
+        fullgraph: Fullgraph flag.
+        dynamic: Dynamic shapes flag.
+        backend: Target backend.
+        isolate_recompiles: Isolate recompiles flag.
+        recompile_limit: Recompile limit.
+        disable: False (enabled compilation).
+        name: Optional graph name.
+        options: Compiler options.
+        mode: Optimization mode.
+        dynamic_shapes: Dynamic shapes config.
+        *args: Additional positional arguments.
+        **kwargs: Additional keyword arguments.
+
+    Returns:
+        Compiled module wrapper.
+    """
+
+
+@overload
+def compile(
+    model: _CompileModT,
+    fullgraph: OpArg = None,
+    dynamic: OpArg = None,
+    backend: OpArg = None,
+    isolate_recompiles: OpArg = None,
+    recompile_limit: OpArg = None,
+    *,
+    disable: Literal[True],
+    name: str | None = None,
+    options: OpArg = None,
+    mode: OpArg = None,
+    dynamic_shapes: OpArg = None,
+    **kwargs: OpArg,
+) -> _CompileModT:
+    """Returns `model` unmodified when `disable=True`.
+
+    Args:
+        model: Target module.
+        fullgraph: Fullgraph flag.
+        dynamic: Dynamic shapes flag.
+        backend: Target backend.
+        isolate_recompiles: Isolate recompiles flag.
+        recompile_limit: Recompile limit.
+        disable: True (bypass compilation).
+        name: Optional graph name.
+        options: Compiler options.
+        mode: Optimization mode.
+        dynamic_shapes: Dynamic shapes config.
+        **kwargs: Additional keyword arguments.
+
+    Returns:
+        Original `model` unmodified.
+    """
+
+
+@overload
+def compile(
+    model: Tensor,
     fullgraph: OpArg = None,
     dynamic: OpArg = None,
     backend: OpArg = None,
@@ -3073,7 +3178,126 @@ def compile(
     dynamic_shapes: OpArg = None,
     *args: OpArg,
     **kwargs: OpArg,
-) -> OpArg:
+) -> Tensor:
+    """Returns a non-callable `Tensor` argument unmodified.
+
+    Args:
+        model: Input tensor.
+        fullgraph: Fullgraph flag.
+        dynamic: Dynamic shapes flag.
+        backend: Target backend.
+        isolate_recompiles: Isolate recompiles flag.
+        recompile_limit: Recompile limit.
+        disable: Disable flag.
+        name: Optional graph name.
+        options: Compiler options.
+        mode: Optimization mode.
+        dynamic_shapes: Dynamic shapes config.
+        *args: Additional positional arguments.
+        **kwargs: Additional keyword arguments.
+
+    Returns:
+        Unmodified `Tensor`.
+    """
+
+
+@overload
+def compile(
+    model: None = None,
+    fullgraph: OpArg = None,
+    dynamic: OpArg = None,
+    backend: OpArg = None,
+    isolate_recompiles: OpArg = None,
+    recompile_limit: OpArg = None,
+    disable: OpArg = None,
+    name: OpArg = None,
+    options: OpArg = None,
+    mode: OpArg = None,
+    dynamic_shapes: OpArg = None,
+    *args: OpArg,
+    **kwargs: OpArg,
+) -> Callable[[Module | CompileCallableSpec], CompiledTorchModule]:
+    """Returns a compilation decorator when `model` is omitted.
+
+    Args:
+        model: None for decorator usage.
+        fullgraph: Fullgraph flag.
+        dynamic: Dynamic shapes flag.
+        backend: Target backend.
+        isolate_recompiles: Isolate recompiles flag.
+        recompile_limit: Recompile limit.
+        disable: Disable flag.
+        name: Optional graph name.
+        options: Compiler options.
+        mode: Optimization mode.
+        dynamic_shapes: Dynamic shapes config.
+        *args: Additional positional arguments.
+        **kwargs: Additional keyword arguments.
+
+    Returns:
+        Decorator compiling a `Module` or callable into `CompiledTorchModule`.
+    """
+
+
+@overload
+def compile(
+    model: CompileCallableSpec,
+    fullgraph: OpArg = None,
+    dynamic: OpArg = None,
+    backend: OpArg = None,
+    isolate_recompiles: OpArg = None,
+    recompile_limit: OpArg = None,
+    disable: Literal[False] = False,
+    name: str | None = None,
+    options: OpArg = None,
+    mode: OpArg = None,
+    dynamic_shapes: OpArg = None,
+    *args: OpArg,
+    **kwargs: OpArg,
+) -> CompiledTorchModule:
+    """Compiles a callable tensor function into a `CompiledTorchModule`.
+
+    Args:
+        model: Target function.
+        fullgraph: Fullgraph flag.
+        dynamic: Dynamic shapes flag.
+        backend: Target backend.
+        isolate_recompiles: Isolate recompiles flag.
+        recompile_limit: Recompile limit.
+        disable: False (enabled compilation).
+        name: Optional graph name.
+        options: Compiler options.
+        mode: Optimization mode.
+        dynamic_shapes: Dynamic shapes config.
+        *args: Additional positional arguments.
+        **kwargs: Additional keyword arguments.
+
+    Returns:
+        Compiled callable wrapper.
+    """
+
+
+def compile(
+    model: Module | CompileCallableSpec | OpArg = None,
+    fullgraph: OpArg = None,
+    dynamic: OpArg = None,
+    backend: OpArg = None,
+    isolate_recompiles: OpArg = None,
+    recompile_limit: OpArg = None,
+    disable: OpArg = None,
+    name: OpArg = None,
+    options: OpArg = None,
+    mode: OpArg = None,
+    dynamic_shapes: OpArg = None,
+    *args: OpArg,
+    **kwargs: OpArg,
+) -> (
+    CompiledTorchModule
+    | Callable[[Module | CompileCallableSpec], CompiledTorchModule]
+    | Module
+    | CompileCallableSpec
+    | OpArg
+):
     """Applies `torch.compile`.
 
     Args:
@@ -3095,21 +3319,24 @@ def compile(
         Result of `torch.compile`.
     """
     _ = (
-        model,
         fullgraph,
         dynamic,
         backend,
         isolate_recompiles,
         recompile_limit,
-        disable,
-        name,
         options,
         mode,
         dynamic_shapes,
         args,
         kwargs,
+        VariadicTorchCallable,
     )
-    return model
+    name_str = name if isinstance(name, str) else None
+    return compile_torch_target(
+        model,
+        disable=_builtin_bool(disable),
+        name=name_str,
+    )
 
 
 def compiled_with_cxx11_abi(*args: OpArg, **kwargs: OpArg) -> _builtin_bool:
@@ -7521,15 +7748,31 @@ def index_select(
     Returns:
         Result of `torch.index_select`.
     """
-    _ = (
-        input,
-        dim,
-        index,
-        out,
-        args,
-        kwargs,
+    _ = (args, kwargs)
+    _ensure_compiler_mode()
+    in_t = _as_tensor(input)
+    rank = len(in_t.shape)
+    if index is None or rank == 0:
+        return in_t
+    eff_dim = _builtin_int(dim) if isinstance(dim, _builtin_int) else 0
+    norm_dim = eff_dim if eff_dim >= 0 else rank + eff_dim
+    raw_idx = index if isinstance(index, Tensor) else Tensor(index, dtype=DType.int64)
+    idx_1d = (
+        zero_torch.reshape(raw_idx, (_builtin_int(raw_idx.numel()),))
+        if len(raw_idx.shape) != 1
+        else raw_idx
     )
-    return _as_tensor(input)
+    if not _tracer.is_tracing and in_t.requires_grad:
+        from zero_torch.autograd.math_ops import IndexSelectBackward
+
+        res = IndexSelectBackward.apply(in_t, norm_dim, idx_1d)
+    else:
+        prefix = tuple(builtins.slice(None) for _ in _builtin_range(norm_dim))
+        res = _wrap(in_t._tensor[prefix + (idx_1d._tensor,)])
+    if isinstance(out, Tensor):
+        out.copy_(res)
+        return out
+    return res
 
 
 def indices_copy(

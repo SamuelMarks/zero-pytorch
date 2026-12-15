@@ -61,12 +61,11 @@ class Sequential(Module):
             *args: Modules (or a single mapping of named modules) to add in sequence.
         """
         super().__init__()
-        if len(args) == 1 and isinstance(args[0], Mapping):
-            for key, mod in args[0].items():
-                self.add_module(key, mod)
-        else:
-            for idx, arg in enumerate(args):
-                assert isinstance(arg, Module)
+        for idx, arg in enumerate(args):
+            if isinstance(arg, Mapping):
+                for key, mod in arg.items():
+                    self.add_module(key, mod)
+            else:
                 self.add_module(str(idx), arg)
 
     def __len__(self) -> int:

@@ -1388,13 +1388,9 @@ class SGD(Optimizer):
                 param_state = self.state.setdefault(id(p), {})
                 s_state: dict[str, S_Tensor] = {}
                 if "momentum_buffer" in param_state:
-                    mb_t = param_state["momentum_buffer"]._tensor
-                    assert isinstance(mb_t, S_Tensor)
-                    s_state["momentum_buffer"] = mb_t
+                    s_state["momentum_buffer"] = param_state["momentum_buffer"]._tensor
 
                 p_t, grad_t = p._tensor, d_p._tensor
-                assert isinstance(p_t, S_Tensor)
-                assert isinstance(grad_t, S_Tensor)
 
                 new_p, new_s_state = _opt.sgd_update(p_t, grad_t, cfg, state=s_state)
 

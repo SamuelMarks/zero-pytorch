@@ -9,7 +9,7 @@ from ml_switcheroo_compiler.ops.base import get_op
 from ml_switcheroo_compiler.ops.dispatcher import dispatch_multi_op
 
 import zero_torch
-from zero_torch._types import DTypeLike, OpArg
+from zero_torch._types import DTypeLike, OpArg, _require_not_none
 from zero_torch.tensor import Tensor, _flatten_nested, _wrap, _wrap_tuple
 
 
@@ -25,8 +25,7 @@ def _pick_first(primary: Tensor | None, alias: Tensor | None) -> Tensor:
     """
     if primary is not None:
         return primary
-    assert alias is not None
-    return alias
+    return _require_not_none(alias)
 
 
 def cond(
@@ -84,8 +83,9 @@ def slogdet(
     Returns:
         Tuple of `(sign, logabsdet)` tensors.
     """
-    mat = A if A is not None else (input if input is not None else nan)
-    assert mat is not None
+    mat = _require_not_none(
+        A if A is not None else (input if input is not None else nan)
+    )
     return _wrap_tuple(dispatch_multi_op("Slogdet", mat._tensor, **kwargs))
 
 
@@ -526,8 +526,7 @@ def lu_solve(
     eye_n = zero_torch.eye(n, dtype=LU.dtype)
     l_mat = zero_torch.tril(LU, diagonal=-1) + eye_n
     u_mat = zero_torch.triu(LU)
-    p_rows = eye_n.tolist()
-    assert isinstance(p_rows, list)
+    p_rows = [[1.0 if r == c else 0.0 for c in range(int(n))] for r in range(int(n))]
     piv_flat = _flatten_nested(pivots.tolist())
     for i, p_val in enumerate(piv_flat):
         raw_idx = int(float(p_val)) if isinstance(p_val, (int, float)) else i
@@ -1174,8 +1173,8 @@ def householder_product(
         Orthogonal/unitary matrix product tensor.
     """
     mat = _pick_first(A, input)
-    assert tau is not None
-    res = _wrap(get_op("HouseholderProduct")()(mat._tensor, tau._tensor, **kwargs))
+    req_tau = _require_not_none(tau)
+    res = _wrap(get_op("HouseholderProduct")()(mat._tensor, req_tau._tensor, **kwargs))
     if out is not None:
         return out.copy_(res)
     return res

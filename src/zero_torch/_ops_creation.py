@@ -127,8 +127,7 @@ def _broadcast_shapes_impl(*shapes: OpArg) -> tuple[int, ...]:
         if isinstance(s, (list, tuple)):
             norm_shapes.append(tuple(int(x) for x in s if isinstance(x, int)))
         else:
-            assert isinstance(s, int)
-            norm_shapes.append((s,))
+            norm_shapes.append((int(str(s)),))
     if not norm_shapes:
         return (1,)
     max_ndim = max(len(s) for s in norm_shapes)

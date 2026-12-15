@@ -88,6 +88,7 @@ show_missing = true
 exclude_lines = [
     "if __name__ == .__main__.:",
     "if (not )?TYPE_CHECKING:",
+    "@overload",
 ]
 
 [tool.mypy]
@@ -107,7 +108,7 @@ warn_return_any = true
 warn_redundant_casts = true
 
 [[tool.mypy.overrides]]
-module = "zero_torch.tensor"
+module = ["zero_torch.tensor", "zero_torch._tensor_views"]
 disable_error_code = ["override"]
 
 [tool.pytest.ini_options]

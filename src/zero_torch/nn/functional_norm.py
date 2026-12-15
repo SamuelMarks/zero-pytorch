@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 from ml_switcheroo_compiler.ops.nn.normalization import l2_normalize
 
 import zero_torch
+from zero_torch._tensor_views import SymbolicDim as _SymbolicDim
 from zero_torch._types import OpArg, ShapeLike
 from zero_torch.tensor import Tensor, _to_tensor, _wrap
+from zero_torch.tracing import _tracer
+
+_FUNCTIONAL_BUFFER_UPDATES: ContextVar[dict[int, Tensor] | None] = ContextVar(
+    "_functional_buffer_updates", default=None
+)
+
+
+def _record_or_apply_buffer_update(buf: Tensor, next_val: Tensor) -> None:
+    """Records a functional buffer update when active, skips in-place mutation while tracing, or updates `buf` eagerly.
+
+    Args:
+        buf: Target normalization buffer tensor.
+        next_val: Computed updated buffer tensor.
+    """
+    active_updates = _FUNCTIONAL_BUFFER_UPDATES.get()
+    if active_updates is not None:
+        active_updates[id(buf)] = next_val
+        return
+    if _tracer.is_tracing:
+        return
+    buf.copy_(next_val.detach())
 
 
 def _norm_shape_tuple(shape: ShapeLike | OpArg) -> tuple[int, ...]:
@@ -76,7 +100,7 @@ def batch_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
         v = zero_torch.mean(diff * diff)
         return diff * zero_torch.rsqrt(v + eps)
 
-    c = x.shape[1]
+    c = int(x.shape[1])
     reduce_axes = (0,) + tuple(range(2, ndim))
     bcast_shape = (1, c) + (1,) * (ndim - 2)
 
@@ -87,11 +111,18 @@ def batch_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
         if training and running_mean is not None and running_var is not None:
             mean_1d = zero_torch.reshape(batch_mean, (c,))
             var_1d = zero_torch.reshape(batch_var, (c,))
-            n = x.numel() // c if c > 0 else 1
-            corr = float(n) / float(n - 1) if n > 1 else 1.0
-            running_mean.copy_((1.0 - momentum) * running_mean + momentum * mean_1d)
-            running_var.copy_(
-                (1.0 - momentum) * running_var + momentum * (var_1d * corr)
+            has_sym = any(isinstance(d, _SymbolicDim) for d in x.shape)
+            if has_sym:
+                corr = 1.0
+            else:
+                n = int(x.numel()) // c if c > 0 else 1
+                corr = float(n) / float(n - 1) if n > 1 else 1.0
+            _record_or_apply_buffer_update(
+                running_mean, (1.0 - momentum) * running_mean + momentum * mean_1d
+            )
+            _record_or_apply_buffer_update(
+                running_var,
+                (1.0 - momentum) * running_var + momentum * (var_1d * corr),
             )
         out = diff * zero_torch.rsqrt(batch_var + eps)
     else:
@@ -178,7 +209,7 @@ def instance_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
             out = out + zero_torch.reshape(bias, (c, 1))
         return out
 
-    c = x.shape[1]
+    c = int(x.shape[1])
     spatial_axes = tuple(range(2, ndim))
     bcast_shape = (1, c) + (1,) * (ndim - 2)
 
@@ -189,11 +220,19 @@ def instance_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
         if use_input_stats and running_mean is not None and running_var is not None:
             mean_1d = zero_torch.reshape(zero_torch.mean(m, axis=0), (c,))
             var_1d = zero_torch.reshape(zero_torch.mean(v, axis=0), (c,))
-            spatial_n = x.numel() // (x.shape[0] * c) if (x.shape[0] * c) > 0 else 1
-            corr = float(spatial_n) / float(spatial_n - 1) if spatial_n > 1 else 1.0
-            running_mean.copy_((1.0 - momentum) * running_mean + momentum * mean_1d)
-            running_var.copy_(
-                (1.0 - momentum) * running_var + momentum * (var_1d * corr)
+            has_sym = any(isinstance(d, _SymbolicDim) for d in x.shape)
+            if has_sym:
+                corr = 1.0
+            else:
+                denom = int(x.shape[0]) * c
+                spatial_n = int(x.numel()) // denom if denom > 0 else 1
+                corr = float(spatial_n) / float(spatial_n - 1) if spatial_n > 1 else 1.0
+            _record_or_apply_buffer_update(
+                running_mean, (1.0 - momentum) * running_mean + momentum * mean_1d
+            )
+            _record_or_apply_buffer_update(
+                running_var,
+                (1.0 - momentum) * running_var + momentum * (var_1d * corr),
             )
         out = diff * zero_torch.rsqrt(v + eps)
     else:
@@ -253,3 +292,58 @@ def rms_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
     if weight is not None:
         out = out * weight
     return out
+
+
+def apply_rotary_emb(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    interleaved: bool = False,
+) -> Tensor:
+    """Applies rotary positional embeddings (`RoPE`) to query or key tensor `x`.
+
+    Supports 2D `(T, D)`, 3D `(B, T, D)`, and 4D `(B, H, T, D)` or `(B, T, H, D)` query/key
+    tensors used in Gemma 4 and Qwen 3, in both half-rotated (`interleaved=False`) and
+    adjacent-pair (`interleaved=True`) layouts.
+
+    Args:
+        x: Input query or key tensor whose last dimension `D` is even.
+        cos: Cosine frequency table broadcastable to `x`'s half-dimension `D // 2` (or `D`).
+        sin: Sine frequency table broadcastable to `x`'s half-dimension `D // 2` (or `D`).
+        interleaved: If `True`, rotates `(x[..., ::2], x[..., 1::2])`; otherwise `(x[..., :D//2], x[..., D//2:])`.
+
+    Returns:
+        Rotary-embedded tensor with the same shape as `x`.
+    """
+    head_dim = int(x.shape[-1])
+    half = head_dim // 2
+    cos_h = cos[..., :half] if int(cos.shape[-1]) > half else cos
+    sin_h = sin[..., :half] if int(sin.shape[-1]) > half else sin
+
+    if len(x.shape) == 4 and len(cos_h.shape) == 2:
+        seq_t = int(cos_h.shape[0])
+        if int(x.shape[1]) == seq_t and int(x.shape[2]) != seq_t:
+            bshape = (1, seq_t, 1, half)
+        else:
+            bshape = (1, 1, seq_t, half)
+        cos_h = zero_torch.reshape(cos_h, bshape)
+        sin_h = zero_torch.reshape(sin_h, bshape)
+    elif len(x.shape) == 3 and len(cos_h.shape) == 2:
+        seq_t = int(cos_h.shape[0])
+        cos_h = zero_torch.reshape(cos_h, (1, seq_t, half))
+        sin_h = zero_torch.reshape(sin_h, (1, seq_t, half))
+
+    if interleaved:
+        x_even = x[..., ::2]
+        x_odd = x[..., 1::2]
+        out_even = x_even * cos_h - x_odd * sin_h
+        out_odd = x_odd * cos_h + x_even * sin_h
+        return zero_torch.reshape(
+            zero_torch.stack([out_even, out_odd], dim=-1), x.shape
+        )
+
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    out1 = x1 * cos_h - x2 * sin_h
+    out2 = x2 * cos_h + x1 * sin_h
+    return zero_torch.concatenate([out1, out2], dim=-1)

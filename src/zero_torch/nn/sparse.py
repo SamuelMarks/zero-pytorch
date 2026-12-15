@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from ml_switcheroo_compiler.core.dtype import DType
+
 import zero_torch
+from zero_torch._types import _require_not_none
 from zero_torch.nn.init import normal_
 from zero_torch.tensor import Tensor, _flatten_nested
 
@@ -17,11 +20,14 @@ def _zero_padding_row(weight: Parameter, padding_idx: int | None) -> None:
         padding_idx: Optional padding index.
     """
     if padding_idx is not None:
-        rows = weight.tolist()
-        assert isinstance(rows, list)
-        norm_idx = padding_idx if padding_idx >= 0 else len(rows) + padding_idx
-        rows[norm_idx] = [0.0] * weight.shape[1]
-        weight.copy_(Tensor(rows, dtype=weight.dtype))
+        num_rows = int(weight.shape[0])
+        norm_idx = padding_idx if padding_idx >= 0 else num_rows + padding_idx
+        row_ids = zero_torch.unsqueeze(
+            zero_torch.arange(0, num_rows, dtype=DType.int64), 1
+        )
+        weight.copy_(
+            zero_torch.where(row_ids == norm_idx, zero_torch.zeros_like(weight), weight)
+        )
 
 
 class Embedding(Module):
@@ -96,9 +102,9 @@ class Embedding(Module):
 
     def reset_parameters(self) -> None:
         """Initializes `self.weight` from $N(0, 1)$ and zeroes out `padding_idx` if set."""
-        assert self.weight is not None
-        normal_(self.weight)
-        _zero_padding_row(self.weight, self.padding_idx)
+        w = _require_not_none(self.weight)
+        normal_(w)
+        _zero_padding_row(w, self.padding_idx)
 
     def forward(self, input: Tensor) -> Tensor:
         """Looks up embedding vectors for the given input indices.
@@ -109,10 +115,10 @@ class Embedding(Module):
         Returns:
             Embedded tensor of shape (*input.shape, embedding_dim).
         """
-        assert self.weight is not None
+        w = _require_not_none(self.weight)
         return zero_torch.nn.functional.embedding(
             input,
-            self.weight,
+            w,
             padding_idx=self.padding_idx,
             max_norm=self.max_norm,
             norm_type=self.norm_type,
@@ -192,9 +198,9 @@ class EmbeddingBag(Module):
 
     def reset_parameters(self) -> None:
         """Initializes `self.weight` from $N(0, 1)$ and zeroes out `padding_idx` if set."""
-        assert self.weight is not None
-        normal_(self.weight)
-        _zero_padding_row(self.weight, self.padding_idx)
+        w = _require_not_none(self.weight)
+        normal_(w)
+        _zero_padding_row(w, self.padding_idx)
 
     def _reduce_bag(self, bag_emb: Tensor, axis: int) -> Tensor:
         """Reduces `bag_emb` along `axis` according to `self.mode`.
@@ -228,10 +234,10 @@ class EmbeddingBag(Module):
         Returns:
             Aggregated embedding tensor of shape (num_bags, embedding_dim).
         """
-        assert self.weight is not None
+        w = _require_not_none(self.weight)
         embedded = zero_torch.nn.functional.embedding(
             input,
-            self.weight,
+            w,
             padding_idx=self.padding_idx,
             max_norm=self.max_norm,
             norm_type=self.norm_type,

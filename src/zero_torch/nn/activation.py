@@ -636,7 +636,6 @@ class Threshold(Module):
         Returns:
             Thresholded tensor.
         """
-        assert input._tensor is not None
         return _wrap(
             where(input._tensor > self.threshold, input._tensor, _to_tensor(self.value))
         )

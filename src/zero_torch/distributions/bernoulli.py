@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from ml_switcheroo_compiler.ops.base import get_op
 
 import zero_torch as torch
+from zero_torch._types import _require_not_none
 from zero_torch.tensor import Tensor, _wrap
 
 from .distribution import Distribution
@@ -48,10 +49,10 @@ class Bernoulli(ExponentialFamily):
             )
             batch_shape = probs.shape
         else:
-            assert logits is not None
-            self.logits = logits
-            self.probs = torch.sigmoid(logits)
-            batch_shape = logits.shape
+            req_logits = _require_not_none(logits)
+            self.logits = req_logits
+            self.probs = torch.sigmoid(req_logits)
+            batch_shape = req_logits.shape
         super().__init__(batch_shape, validate_args=validate_args)
 
     def expand(

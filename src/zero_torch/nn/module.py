@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import dis
+import inspect
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from types import TracebackType
-from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar, overload
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from types import CodeType, FrameType, FunctionType, TracebackType
+from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar, Union, overload
 
 from ml_switcheroo_compiler.core.config import config
 from ml_switcheroo_compiler.core.shape import OpValue
@@ -24,6 +28,7 @@ from zero_torch._types import (
     ParamDictArg,
     Scalar,
     SliceIndexType,
+    _require_not_none,
 )
 from zero_torch.tensor import Tensor, _ArrayDataProtocol, _to_tensor
 from zero_torch.tracing import ProxyTensor, _tracer
@@ -53,6 +58,13 @@ if TYPE_CHECKING:
                 tuple[Tensor | None, ...] | None,
             ],
         ]
+
+        def _as_module(self) -> Module:
+            """Narrows `self` to a concrete `Module` instance.
+
+            Returns:
+                Concrete `Module` instance.
+            """
 
         def forward(self, *args: _P.args, **kwargs: _P.kwargs) -> _R_co:
             """Executes the forward pass of the module.
@@ -115,6 +127,428 @@ class RemovableHandle(Generic[_H]):
         self.remove()
 
 
+_ModT = TypeVar("_ModT", bound="Module")
+
+if TYPE_CHECKING:
+    from typing import TypeAlias
+
+_ModuleInitLeaf: TypeAlias = Union[
+    "Module",
+    "Parameter",
+    Tensor,
+    OpArg,
+    Callable[[Tensor], Tensor],
+]
+_ModuleInitArg: TypeAlias = Union[
+    _ModuleInitLeaf,
+    Sequence["_ModuleInitArg"],
+    Mapping[str, "_ModuleInitArg"],
+    Iterable["Module"],
+    Iterable["Parameter"],
+    Iterable[tuple[str, "Module"]],
+    Iterable[tuple[str, "Parameter"]],
+]
+
+
+@dataclass
+class _ModuleInitFrame:
+    """Active `ContextVar` stack frame tracking reflection-free `nn.Module.__init__` construction."""
+
+    owner: Module | None = None
+    init_code: CodeType | None = None
+    bound_args: dict[str, _ModuleInitArg] = field(default_factory=dict)
+
+
+_ACTIVE_TORCH_MODULE_INIT_STACK: ContextVar[tuple[_ModuleInitFrame, ...]] = ContextVar(
+    "_active_torch_module_init_stack",
+    default=(),
+)
+
+_IGNORED_BYTECODE_OPS: frozenset[str] = frozenset({"CACHE", "EXTENDED_ARG", "NOP"})
+
+
+@dataclass(frozen=True)
+class _BytecodeOp:
+    """Strictly typed bytecode instruction record eliminating `Any` from `dis.Instruction`."""
+
+    opname: str
+    offset: int
+    argval: str | int | None
+
+
+def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
+    """Extracts non-cache bytecode instructions from `code`.
+
+    Args:
+        code: Compiled Python code object.
+
+    Returns:
+        Ordered list of filtered `_BytecodeOp` records.
+    """
+    out: list[_BytecodeOp] = []
+    for ins in dis.get_instructions(code):
+        if ins.opname not in _IGNORED_BYTECODE_OPS:
+            raw_arg = ins.argval
+            clean_arg: str | int | None = (
+                raw_arg
+                if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)
+                else None
+            )
+            out.append(
+                _BytecodeOp(opname=ins.opname, offset=ins.offset, argval=clean_arg)
+            )
+    return out
+
+
+def _match_self_store_at(
+    instrs: Sequence[_BytecodeOp],
+    pos: int,
+    self_var: str,
+) -> str | None:
+    """Checks whether `instrs[pos:]` stores the top-of-stack value onto `self.<attr>`.
+
+    Follows optional forward jumps emitted by ternary expressions (`a if cond else b`).
+
+    Args:
+        instrs: Filtered instruction sequence.
+        pos: Candidate instruction index immediately after value production.
+        self_var: Name of the receiver local variable (`'self'`).
+
+    Returns:
+        Target attribute name string if matched, otherwise `None`.
+    """
+    idx = pos
+    if idx < len(instrs) and instrs[idx].opname == "JUMP_FORWARD":
+        jump_target = instrs[idx].argval
+        idx = next(
+            (i for i, ci in enumerate(instrs) if ci.offset == jump_target),
+            idx,
+        )
+    if (
+        idx + 1 < len(instrs)
+        and instrs[idx].opname in ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF")
+        and instrs[idx].argval == self_var
+        and instrs[idx + 1].opname == "STORE_ATTR"
+        and isinstance(instrs[idx + 1].argval, str)
+    ):
+        return str(instrs[idx + 1].argval)
+    return None
+
+
+def _resolve_store_attr_in_frame(frame: FrameType, owner: Module) -> str | None:
+    """Resolves the `self.<attr>` destination of the active call expression in `frame`.
+
+    Supports both direct `self.attr = Child(...)` and two-step `tmp = Child(...); self.attr = tmp`.
+
+    Args:
+        frame: Caller execution frame to inspect.
+        owner: Expected `Module` receiver bound to `self` in `frame`.
+
+    Returns:
+        Attribute name assigned on `owner`, or `None` if not assigned to `self.<attr>`.
+    """
+    varnames = frame.f_code.co_varnames
+    if not varnames or frame.f_locals.get(varnames[0]) is not owner:
+        return None
+    self_var = varnames[0]
+    instrs = _filtered_instructions(frame.f_code)
+    call_idx = 0
+    for idx, ins in enumerate(instrs):
+        if ins.offset <= frame.f_lasti:
+            call_idx = idx
+    direct = _match_self_store_at(instrs, call_idx + 1, self_var)
+    if direct is not None:
+        return direct
+    next_idx = call_idx + 1
+    if (
+        next_idx < len(instrs)
+        and instrs[next_idx].opname == "STORE_FAST"
+        and isinstance(instrs[next_idx].argval, str)
+    ):
+        local_name = instrs[next_idx].argval
+        for scan_i in range(next_idx + 1, len(instrs)):
+            scan_ins = instrs[scan_i]
+            if scan_ins.opname == "STORE_FAST" and scan_ins.argval == local_name:
+                break
+            if (
+                scan_ins.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+                and scan_ins.argval == local_name
+            ):
+                via_local = _match_self_store_at(instrs, scan_i + 1, self_var)
+                if via_local is not None:
+                    return via_local
+    return None
+
+
+def _resolve_caller_attr_for_owner(owner: Module) -> str | None:
+    """Walks active Python call frames to locate a `self.<attr> = ...` store targeting `owner`.
+
+    Args:
+        owner: Enclosing `Module` currently running `__init__`.
+
+    Returns:
+        Attribute name string if assigned onto `owner`, otherwise `None`.
+    """
+    cur = inspect.currentframe()
+    depth = 0
+    while cur is not None and depth < 8:
+        found = _resolve_store_attr_in_frame(cur, owner)
+        if found is not None:
+            return found
+        cur = cur.f_back
+        depth += 1
+    return None
+
+
+def _bind_init_parameters(
+    code: CodeType,
+    args: tuple[_ModuleInitArg, ...],
+    kwargs: Mapping[str, _ModuleInitArg],
+) -> dict[str, _ModuleInitArg]:
+    """Binds positional and keyword `__init__` arguments to parameter names from `code`.
+
+    Args:
+        code: `__init__` method `CodeType`.
+        args: Positional constructor arguments (excluding `self`).
+        kwargs: Keyword constructor arguments.
+
+    Returns:
+        Mapping from parameter local variable names to passed values.
+    """
+    bound: dict[str, _ModuleInitArg] = {}
+    pos_count = code.co_argcount
+    varnames = code.co_varnames
+    for idx, val in enumerate(args):
+        param_pos = idx + 1
+        if param_pos < pos_count and param_pos < len(varnames):
+            bound[varnames[param_pos]] = val
+    kw_end = min(len(varnames), pos_count + code.co_kwonlyargcount)
+    valid_kw_names = set(varnames[1:kw_end])
+    for key, val in kwargs.items():
+        if key in valid_kw_names:
+            bound[key] = val
+    return bound
+
+
+def _copy_member_between(
+    src_owner: Module,
+    src_attr: str,
+    dst_owner: Module,
+    dst_attr: str,
+) -> None:
+    """Propagates a tied parameter, buffer, or submodule reference from `src_owner` to `dst_owner`.
+
+    Args:
+        src_owner: Source `Module` holding `src_attr`.
+        src_attr: Registered parameter, buffer, or submodule name on `src_owner`.
+        dst_owner: Destination `Module` receiving `dst_attr`.
+        dst_attr: Target name under which to register on `dst_owner`.
+    """
+    if src_attr in src_owner._parameters:
+        dst_owner.register_parameter(dst_attr, src_owner._parameters[src_attr])
+    elif src_attr in src_owner._buffers:
+        persistent = src_attr not in src_owner._non_persistent_buffers_set
+        dst_owner.register_buffer(
+            dst_attr, src_owner._buffers[src_attr], persistent=persistent
+        )
+    elif src_attr in src_owner._modules:
+        dst_owner.add_module(dst_attr, src_owner._modules[src_attr])
+
+
+def _reconcile_init_args_and_ties(frame: _ModuleInitFrame) -> None:
+    """Registers pre-built `__init__` argument children and synchronizes tied weights/aliases.
+
+    Args:
+        frame: Completed `_ModuleInitFrame` for a newly initialized `Module`.
+    """
+    owner = _require_not_none(frame.owner)
+    code = _require_not_none(frame.init_code)
+    self_var = code.co_varnames[0]
+    instrs = _filtered_instructions(code)
+
+    for idx, ins in enumerate(instrs):
+        if (
+            ins.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+            and isinstance(ins.argval, str)
+            and ins.argval in frame.bound_args
+        ):
+            arg_val = frame.bound_args[ins.argval]
+            target_attr = _match_self_store_at(instrs, idx + 1, self_var)
+            if target_attr is not None:
+                if isinstance(arg_val, Module) and target_attr not in owner._modules:
+                    owner.add_module(target_attr, arg_val)
+                elif (
+                    isinstance(arg_val, Parameter)
+                    and target_attr not in owner._parameters
+                ):
+                    owner.register_parameter(target_attr, arg_val)
+
+    total = len(instrs)
+    for idx in range(total):
+        i0 = instrs[idx]
+        if i0.opname not in ("LOAD_FAST", "LOAD_FAST_CHECK") or i0.argval != self_var:
+            continue
+        if idx + 5 < total:
+            i1, i2, i3, i4, i5 = (
+                instrs[idx + 1],
+                instrs[idx + 2],
+                instrs[idx + 3],
+                instrs[idx + 4],
+                instrs[idx + 5],
+            )
+            if (
+                i1.opname == "LOAD_ATTR"
+                and i2.opname == "LOAD_ATTR"
+                and i3.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+                and i3.argval == self_var
+                and i4.opname == "LOAD_ATTR"
+                and i5.opname == "STORE_ATTR"
+                and isinstance(i1.argval, str)
+                and isinstance(i2.argval, str)
+                and isinstance(i4.argval, str)
+                and isinstance(i5.argval, str)
+            ):
+                src_mod = owner._modules.get(i1.argval)
+                dst_mod = owner._modules.get(i4.argval)
+                if src_mod is not None and dst_mod is not None:
+                    _copy_member_between(src_mod, i2.argval, dst_mod, i5.argval)
+                continue
+        if idx + 4 < total:
+            i1, i2, i3, i4 = (
+                instrs[idx + 1],
+                instrs[idx + 2],
+                instrs[idx + 3],
+                instrs[idx + 4],
+            )
+            if (
+                i1.opname == "LOAD_ATTR"
+                and i2.opname == "LOAD_ATTR"
+                and i3.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+                and i3.argval == self_var
+                and i4.opname == "STORE_ATTR"
+                and isinstance(i1.argval, str)
+                and isinstance(i2.argval, str)
+                and isinstance(i4.argval, str)
+            ):
+                src_mod = owner._modules.get(i1.argval)
+                if src_mod is not None:
+                    _copy_member_between(src_mod, i2.argval, owner, i4.argval)
+                continue
+            if (
+                i1.opname == "LOAD_ATTR"
+                and i2.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+                and i2.argval == self_var
+                and i3.opname == "LOAD_ATTR"
+                and i4.opname == "STORE_ATTR"
+                and isinstance(i1.argval, str)
+                and isinstance(i3.argval, str)
+                and isinstance(i4.argval, str)
+            ):
+                dst_mod = owner._modules.get(i3.argval)
+                if dst_mod is not None:
+                    _copy_member_between(owner, i1.argval, dst_mod, i4.argval)
+                continue
+        if idx + 3 < total:
+            i1, i2, i3 = instrs[idx + 1], instrs[idx + 2], instrs[idx + 3]
+            if (
+                i1.opname == "LOAD_ATTR"
+                and i2.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+                and i2.argval == self_var
+                and i3.opname == "STORE_ATTR"
+                and isinstance(i1.argval, str)
+                and isinstance(i3.argval, str)
+            ):
+                _copy_member_between(owner, i1.argval, owner, i3.argval)
+
+
+def _auto_register_parameter(param: Parameter) -> None:
+    """Registers `param` onto the active enclosing `Module` when assigned to `self.<attr>`.
+
+    Args:
+        param: Newly constructed `Parameter` instance.
+    """
+    stack = _ACTIVE_TORCH_MODULE_INIT_STACK.get()
+    if not stack:
+        return
+    owner = _require_not_none(stack[-1].owner)
+    attr_name = _resolve_caller_attr_for_owner(owner)
+    if attr_name is not None:
+        owner.register_parameter(attr_name, param)
+
+
+def _extract_init_code(cls: _ModuleMeta) -> CodeType | None:
+    """Extracts the compiled `CodeType` of `cls.__init__` when defined in Python.
+
+    Args:
+        cls: Concrete `Module` metaclass instance being instantiated.
+
+    Returns:
+        `CodeType` of `cls.__init__` or `None`.
+    """
+    init_codes = [
+        member.__code__
+        for name, member in inspect.getmembers(cls)
+        if name == "__init__" and isinstance(member, FunctionType)
+    ]
+    return init_codes[0] if init_codes else None
+
+
+class _ModuleMeta(type):
+    """Typed metaclass tracking `nn.Module` hierarchy construction via `_ACTIVE_TORCH_MODULE_INIT_STACK`."""
+
+    def __call__(
+        cls,
+        *args: _ModuleInitArg,
+        **kwargs: _ModuleInitArg,
+    ) -> Module:
+        """Instantiates `cls` inside a scoped `_ModuleInitFrame` and registers onto any active parent `Module`.
+
+        Args:
+            *args: Positional arguments forwarded to `cls.__init__`.
+            **kwargs: Keyword arguments forwarded to `cls.__init__`.
+
+        Returns:
+            Initialized `Module` instance.
+        """
+        init_code = _extract_init_code(cls)
+        bound = (
+            _bind_init_parameters(init_code, args, kwargs)
+            if init_code is not None
+            else {}
+        )
+        frame = _ModuleInitFrame(owner=None, init_code=init_code, bound_args=bound)
+        prev_stack = _ACTIVE_TORCH_MODULE_INIT_STACK.get()
+        tok = _ACTIVE_TORCH_MODULE_INIT_STACK.set((*prev_stack, frame))
+        inst: Module
+        try:
+            type.__call__(cls, *args, **kwargs)
+            inst = _require_not_none(
+                frame.owner, "Module allocation did not bind _ModuleInitFrame"
+            )
+            _reconcile_init_args_and_ties(frame)
+        finally:
+            _ACTIVE_TORCH_MODULE_INIT_STACK.reset(tok)
+
+        parent_stack = _ACTIVE_TORCH_MODULE_INIT_STACK.get()
+        if parent_stack:
+            parent_owner = _require_not_none(parent_stack[-1].owner)
+            attr_name = _resolve_caller_attr_for_owner(parent_owner)
+            if attr_name is not None:
+                parent_owner.add_module(attr_name, inst)
+        return inst
+
+
+if TYPE_CHECKING:
+
+    class _ModuleLifecycleBase:
+        """Static base class preserving exact `Module.__init__` signatures under `mypy --strict`."""
+
+else:
+
+    class _ModuleLifecycleBase(metaclass=_ModuleMeta):
+        """Runtime metaclass lifecycle base activating `_ModuleMeta.__call__`."""
+
+
 class Parameter(Tensor):
     """A kind of Tensor that is to be considered a module parameter."""
 
@@ -136,6 +570,7 @@ class Parameter(Tensor):
         _ = (args, kwargs)
         super().__init__(data, requires_grad=requires_grad)
         self._param_id: str = "param_" + str(uuid.uuid4())
+        _auto_register_parameter(self)
 
     @property
     def data(
@@ -155,6 +590,8 @@ class Parameter(Tensor):
             The parameter data or traced `SwitcherooTensor`.
         """
         if _tracer.is_tracing:
+            if isinstance(self._tensor.data, ProxyTensor):
+                return self._tensor.data
             out_id = str(uuid.uuid4())
             node = LogicalNode(
                 id=out_id,
@@ -177,12 +614,13 @@ class Parameter(Tensor):
         return self._tensor.data if self._tensor is not None else None
 
 
-class Module:
+class Module(_ModuleLifecycleBase):
     """Base class for all neural network modules."""
 
     training: bool = True
     dump_patches: bool = False
     _version: int = 1
+    _instance_state_initialized: bool = False
     _parameters: dict[str, Parameter] = {}
     _buffers: dict[str, Tensor] = {}
     _non_persistent_buffers_set: set[str] = set()
@@ -213,8 +651,60 @@ class Module:
     call_super_init: bool = False
     _compiled_call_impl: str | None = None
     T_destination: str = "T_destination"
+    __signature__: inspect.Signature | None = None
     if not TYPE_CHECKING:
         forward: str = "_forward_unimplemented"
+
+    def __init_subclass__(cls) -> None:
+        """Preserves exact `cls.__init__` signature on `cls.__signature__` across `_ModuleMeta.__call__`."""
+        super().__init_subclass__()
+        init_sig = inspect.signature(cls.__init__)
+        params = list(init_sig.parameters.values())
+        cls.__signature__ = init_sig.replace(parameters=params[1:])
+
+    def __new__(
+        cls: type[_ModT],
+        *args: _ModuleInitArg,
+        **kwargs: _ModuleInitArg,
+    ) -> _ModT:
+        """Allocates a `Module` instance, pre-initializes container dicts, and binds any active `_ModuleInitFrame`.
+
+        Args:
+            *args: Positional constructor arguments (ignored during allocation).
+            **kwargs: Keyword constructor arguments (ignored during allocation).
+
+        Returns:
+            Newly allocated `_ModT` instance.
+        """
+        _ = (args, kwargs)
+        inst: _ModT = super().__new__(cls)
+        inst._ensure_module_state()
+        stack = _ACTIVE_TORCH_MODULE_INIT_STACK.get()
+        if stack and stack[-1].owner is None:
+            stack[-1].owner = inst
+        return inst
+
+    def _ensure_module_state(self) -> None:
+        """Idempotently initializes per-instance submodule, parameter, buffer, and hook dictionaries."""
+        if not self._instance_state_initialized:
+            self._instance_state_initialized = True
+            self._modules = {}
+            self._parameters = {}
+            self._buffers = {}
+            self._non_persistent_buffers_set = set()
+            self._forward_pre_hooks = {}
+            self._forward_hooks = {}
+            self._backward_hooks = {}
+            self._next_hook_id = 0
+            self.training = True
+
+    def _as_module(self) -> Module:
+        """Returns `self` typed as `Module`.
+
+        Returns:
+            This `Module` instance.
+        """
+        return self
 
     def __init__(self, *args: OpArg, **kwargs: OpArg) -> None:
         """Initializes internal Module state.
@@ -224,15 +714,7 @@ class Module:
             **kwargs: Additional keyword arguments.
         """
         _ = (args, kwargs)
-        self._modules = {}
-        self._parameters = {}
-        self._buffers = {}
-        self._non_persistent_buffers_set = set()
-        self._forward_pre_hooks = {}
-        self._forward_hooks = {}
-        self._backward_hooks = {}
-        self._next_hook_id = 0
-        self.training = True
+        self._ensure_module_state()
 
     if TYPE_CHECKING:
 
@@ -274,13 +756,13 @@ class Module:
         Returns:
             The output of `self.forward(*args, **kwargs)`.
         """
-        assert isinstance(self, Module)
+        mod_self = self._as_module()
         tensor_args: tuple[Tensor, ...] = tuple(
             a for a in args if isinstance(a, Tensor)
         )
         orig_tensors: tuple[Tensor, ...] = tensor_args
         for pre_hook in list(self._forward_pre_hooks.values()):
-            pre_res = pre_hook(self, tensor_args)
+            pre_res = pre_hook(mod_self, tensor_args)
             if pre_res is not None:
                 tensor_args = pre_res if isinstance(pre_res, tuple) else (pre_res,)
                 for orig_t, new_t in zip(orig_tensors, tensor_args):
@@ -289,7 +771,7 @@ class Module:
         result = self.forward(*args, **kwargs)
         if isinstance(result, Tensor):
             for hook in list(self._forward_hooks.values()):
-                hook_res = hook(self, tensor_args, result)
+                hook_res = hook(mod_self, tensor_args, result)
                 if isinstance(hook_res, Tensor):
                     result._tensor = hook_res._tensor
         return result
@@ -1416,3 +1898,9 @@ class ParameterDict(Module):
         """
         _ = (args, kwargs)
         raise NotImplementedError("ParameterDict should not be called.")
+
+
+_BASE_MODULE_INIT_SIG = inspect.signature(Module.__init__)
+Module.__signature__ = _BASE_MODULE_INIT_SIG.replace(
+    parameters=list(_BASE_MODULE_INIT_SIG.parameters.values())[1:]
+)

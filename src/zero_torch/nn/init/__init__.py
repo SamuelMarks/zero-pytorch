@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-import random
 from collections.abc import Callable
+
+from ml_switcheroo_compiler.core.dtype import DType
 
 import zero_torch
 from zero_torch._types import OpArg
@@ -135,42 +136,34 @@ def dirac_(tensor: Tensor, groups: int = 1) -> Tensor:
     min_dim = min(out_per_group, in_ch)
     spatial = shape[2:]
     centers = [s // 2 for s in spatial]
+    n_sp = len(spatial)
 
-    if dimensions == 3:
-        grid3 = [
-            [[0.0 for _ in range(spatial[0])] for _ in range(in_ch)]
-            for _ in range(out_ch)
-        ]
-        for g in range(groups):
-            for d in range(min_dim):
-                grid3[g * out_per_group + d][d][centers[0]] = 1.0
-        return tensor.copy_(Tensor(grid3, dtype=tensor.dtype))
-    if dimensions == 4:
-        grid4 = [
-            [
-                [[0.0 for _ in range(spatial[1])] for _ in range(spatial[0])]
-                for _ in range(in_ch)
-            ]
-            for _ in range(out_ch)
-        ]
-        for g in range(groups):
-            for d in range(min_dim):
-                grid4[g * out_per_group + d][d][centers[0]][centers[1]] = 1.0
-        return tensor.copy_(Tensor(grid4, dtype=tensor.dtype))
-    grid5 = [
-        [
-            [
-                [[0.0 for _ in range(spatial[2])] for _ in range(spatial[1])]
-                for _ in range(spatial[0])
-            ]
-            for _ in range(in_ch)
-        ]
-        for _ in range(out_ch)
-    ]
+    oc_grid = zero_torch.reshape(
+        zero_torch.arange(0, out_ch, dtype=DType.int64),
+        (out_ch, 1) + (1,) * n_sp,
+    )
+    ic_grid = zero_torch.reshape(
+        zero_torch.arange(0, in_ch, dtype=DType.int64),
+        (1, in_ch) + (1,) * n_sp,
+    )
+    ch_match = oc_grid == -1
     for g in range(groups):
-        for d in range(min_dim):
-            grid5[g * out_per_group + d][d][centers[0]][centers[1]][centers[2]] = 1.0
-    return tensor.copy_(Tensor(grid5, dtype=tensor.dtype))
+        ch_match = ch_match | (
+            (ic_grid < min_dim) & (oc_grid == g * out_per_group + ic_grid)
+        )
+    sp_match = ch_match
+    for m, s_len in enumerate(spatial):
+        sp_shape = (1, 1) + tuple(s_len if k == m else 1 for k in range(n_sp))
+        sp_grid = zero_torch.reshape(
+            zero_torch.arange(0, s_len, dtype=DType.int64), sp_shape
+        )
+        sp_match = sp_match & (sp_grid == centers[m])
+    dirac_t = zero_torch.where(
+        sp_match,
+        zero_torch.ones(shape, dtype=tensor.dtype),
+        zero_torch.zeros(shape, dtype=tensor.dtype),
+    )
+    return tensor.copy_(dirac_t)
 
 
 def dirac(*args: OpArg, **kwargs: OpArg) -> Tensor:
@@ -614,13 +607,13 @@ def sparse_(
     rows, cols = tensor.shape
     num_zeros = math.ceil(sparsity * rows)
     normal_(tensor, mean=0.0, std=std, generator=generator)
-    mask_grid = [[1.0 for _ in range(cols)] for _ in range(rows)]
-    for col_idx in range(cols):
-        row_indices = list(range(rows))
-        random.shuffle(row_indices)
-        for zero_row in row_indices[:num_zeros]:
-            mask_grid[zero_row][col_idx] = 0.0
-    mask = Tensor(mask_grid, dtype=tensor.dtype)
+    rand_scores = zero_torch.rand((rows, cols))
+    ranks = zero_torch.argsort(zero_torch.argsort(rand_scores, dim=0), dim=0)
+    mask = zero_torch.where(
+        ranks >= num_zeros,
+        zero_torch.ones_like(tensor),
+        zero_torch.zeros_like(tensor),
+    )
     return tensor.copy_(tensor * mask)
 
 

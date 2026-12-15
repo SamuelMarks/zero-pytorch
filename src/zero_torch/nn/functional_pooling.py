@@ -8,8 +8,11 @@ import math
 import operator
 from collections.abc import Sequence
 
+import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core import config
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.tensor import Tensor as _SwitcherooTensor
+from ml_switcheroo_compiler.ops.nn.pooling import _prepare_pool_config
 from ml_switcheroo_compiler.ops.reductions.api_utils import _emit_reduction_node
 
 import zero_torch
@@ -21,7 +24,14 @@ from zero_torch._types import (
     Size2d,
     Size3d,
 )
-from zero_torch.tensor import Tensor, _flatten_nested, _to_tensor, _wrap
+from zero_torch.tensor import (
+    Tensor,
+    _flatten_nested,
+    _to_tensor,
+    _traced_mode_if_active,
+    _wrap,
+)
+from zero_torch.tracing import _tracer
 
 
 def _format_padding(
@@ -202,25 +212,6 @@ def _to_float_list(t: Tensor) -> list[float]:
     ]
 
 
-def _extract_flat_channels(
-    input: Tensor, batch_channels: int, spatial_numel: int
-) -> list[list[float]]:
-    """Extracts a 2D `[batch_channels][spatial_numel]` float matrix from `input`.
-
-    Args:
-        input: Input tensor.
-        batch_channels: Product of leading non-spatial dimensions.
-        spatial_numel: Product of spatial dimensions.
-
-    Returns:
-        Nested list of shape `[batch_channels][spatial_numel]`.
-    """
-    flat = _to_float_list(input)
-    return [
-        flat[b * spatial_numel : (b + 1) * spatial_numel] for b in range(batch_channels)
-    ]
-
-
 def _adaptive_avg_pool_axis(x: Tensor, out_len: int, axis: int) -> Tensor:
     """Applies 1D adaptive average pooling along a single `axis` using tensor primitives.
 
@@ -234,7 +225,7 @@ def _adaptive_avg_pool_axis(x: Tensor, out_len: int, axis: int) -> Tensor:
     """
     ndim = len(x.shape)
     norm_axis = axis if axis >= 0 else ndim + axis
-    in_len = x.shape[norm_axis]
+    in_len = int(x.shape[norm_axis])
     if out_len == in_len:
         return x
     prefix = tuple(slice(None) for _ in range(norm_axis))
@@ -262,19 +253,8 @@ def _adaptive_avg_pool_nd(
     """
     if len(input.shape) < ndims:
         return input
-    in_spatial = input.shape[-ndims:]
+    in_spatial = tuple(int(sz) for sz in input.shape[-ndims:])
     target = _resolve_opt_size(output_size, ndims, in_spatial)
-    if not config.eager_mode:
-        out_shape = input.shape[:-ndims] + target
-        return _wrap(
-            _emit_reduction_node(
-                f"AdaptiveAvgPool{ndims}D",
-                [_to_tensor(input)],
-                {"output_size": target},
-                out_shape,
-                input.dtype,
-            )
-        )
     out = input
     for i, out_len in enumerate(target):
         out = _adaptive_avg_pool_axis(out, out_len, axis=-ndims + i)
@@ -288,24 +268,24 @@ def _max_pool_from_coord_windows(
     return_indices: bool,
     op_name: str,
 ) -> Tensor | tuple[Tensor, Tensor]:
-    """Executes max pooling (with optional argmax indices) over per-dimension coordinate windows.
+    """Executes max pooling (with optional argmax indices) over per-dimension coordinate windows via compiler ops.
 
     Args:
         input: Input tensor.
         valid_coords: Per-dimension list of window coordinate lists.
         out_spatial: Output spatial dimensions tuple.
         return_indices: Whether to return flattened spatial argmax indices.
-        op_name: Operator name for tracing mode.
+        op_name: Operator name for tracing mode when `return_indices=True`.
 
     Returns:
         Pooled tensor, or `(output, indices)` when `return_indices=True`.
     """
     ndims = len(out_spatial)
     lead_shape = input.shape[:-ndims]
-    in_spatial = input.shape[-ndims:]
+    in_spatial = tuple(int(sz) for sz in input.shape[-ndims:])
     out_shape = lead_shape + out_spatial
 
-    if not config.eager_mode:
+    if _tracer.is_tracing or not config.eager_mode:
         pooled_node = _wrap(
             _emit_reduction_node(
                 op_name,
@@ -328,10 +308,9 @@ def _max_pool_from_coord_windows(
             return pooled_node, idx_node
         return pooled_node
 
-    batch_channels = functools.reduce(operator.mul, lead_shape, 1)
+    batch_channels = functools.reduce(operator.mul, (int(d) for d in lead_shape), 1)
     spatial_numel = functools.reduce(operator.mul, in_spatial, 1)
     strides_in = _spatial_strides(in_spatial)
-    channels = _extract_flat_channels(input, batch_channels, spatial_numel)
 
     flat_windows: list[list[int]] = []
     for win_coords in itertools.product(*valid_coords):
@@ -341,25 +320,88 @@ def _max_pool_from_coord_windows(
         ]
         flat_windows.append(flat_idxs)
 
-    out_vals: list[float] = []
-    out_idxs: list[int] = []
-    for row in channels:
-        for f_win in flat_windows:
-            best_idx = f_win[0]
-            best_val = row[best_idx]
-            for fi in f_win[1:]:
-                val = row[fi]
-                if val > best_val:
-                    best_val = val
-                    best_idx = fi
-            out_vals.append(best_val)
-            out_idxs.append(best_idx)
+    out_numel = len(flat_windows)
+    max_win = max(len(w) for w in flat_windows)
+    padded_windows = [w + [w[0]] * (max_win - len(w)) for w in flat_windows]
+    idx_vec = Tensor([fi for w in padded_windows for fi in w], dtype=DType.int64)
 
-    out_tensor = zero_torch.reshape(Tensor(out_vals, dtype=input.dtype), out_shape)
+    flat_in = zero_torch.reshape(input, (batch_channels, spatial_numel))
+    gathered_2d = zero_torch.index_select(flat_in, 1, idx_vec)
+    gathered_3d = zero_torch.reshape(gathered_2d, (batch_channels, out_numel, max_win))
+    out_tensor = zero_torch.reshape(zero_torch.max(gathered_3d, dim=-1), out_shape)
     if return_indices:
-        idx_tensor = zero_torch.reshape(Tensor(out_idxs, dtype=DType.Int64), out_shape)
-        return out_tensor, idx_tensor
+        local_pos = zero_torch.argmax(gathered_3d, dim=-1, keepdim=True)
+        idx_mat_3d = zero_torch.broadcast_to(
+            Tensor([padded_windows], dtype=DType.int64),
+            (batch_channels, out_numel, max_win),
+        )
+        chosen_idx = zero_torch.gather(idx_mat_3d, 2, local_pos)
+        return out_tensor, zero_torch.reshape(chosen_idx, out_shape)
     return out_tensor
+
+
+def _compiler_max_pool_nd(
+    input: Tensor,
+    k: tuple[int, ...],
+    s: tuple[int, ...],
+    p: tuple[int, ...],
+    d: tuple[int, ...],
+    ceil_mode: bool,
+    return_indices: bool,
+    op_name: str,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Dispatches N-D `NCHW` max pooling through `ml_switcheroo_compiler.ops.max_pool` or window gather.
+
+    Args:
+        input: Input tensor of shape `(*lead, *spatial)`.
+        k: Spatial kernel sizes.
+        s: Spatial strides.
+        p: Spatial symmetric paddings.
+        d: Spatial dilations.
+        ceil_mode: Whether ceiling division is used for output spatial shape.
+        return_indices: Whether to return argmax indices alongside pooled values.
+        op_name: Fallback traced op name when `return_indices=True` or `dilation > 1`.
+
+    Returns:
+        Pooled tensor, or `(output, indices)` when `return_indices=True`.
+    """
+    ndims = len(k)
+    in_spatial = tuple(int(sz) for sz in input.shape[-ndims:])
+    if (
+        d == (1,) * ndims
+        and not return_indices
+        and (_tracer.is_tracing or not input.requires_grad)
+    ):
+        out_spatial = tuple(
+            _pool_out_dim(in_spatial[m], k[m], s[m], p[m], 1, ceil_mode)
+            for m in range(ndims)
+        )
+        pad_pairs = tuple(
+            (
+                p[m],
+                max(
+                    p[m],
+                    (out_spatial[m] - 1) * s[m] + k[m] - in_spatial[m] - p[m],
+                ),
+            )
+            for m in range(ndims)
+        )
+        x_ch = zero_torch.unsqueeze(input, -1)
+        with _traced_mode_if_active():
+            pooled = _ops.max_pool(
+                x_ch._tensor, window_shape=k, strides=s, padding=pad_pairs
+            )
+        pooled_t = (
+            pooled if isinstance(pooled, _SwitcherooTensor) else _to_tensor(pooled)
+        )
+        return zero_torch.reshape(_wrap(pooled_t), input.shape[:-ndims] + out_spatial)
+
+    valid_coords, _, out_spatial = _build_sliding_windows(
+        in_spatial, k, s, p, d, ceil_mode
+    )
+    return _max_pool_from_coord_windows(
+        input, valid_coords, out_spatial, return_indices, op_name
+    )
 
 
 def _avg_pool_nd(
@@ -372,7 +414,7 @@ def _avg_pool_nd(
     divisor_override: int | None,
     ndims: int,
 ) -> Tensor:
-    """Applies `ndims`-D average pooling over the last `ndims` spatial dimensions.
+    """Applies `ndims`-D average pooling over the last `ndims` spatial dimensions via compiler ops.
 
     Args:
         input: Input tensor.
@@ -392,11 +434,57 @@ def _avg_pool_nd(
     p = _normalize_tuple(padding, ndims)
     d = (1,) * ndims
     lead_shape = input.shape[:-ndims]
-    in_spatial = input.shape[-ndims:]
+    in_spatial = tuple(int(sz) for sz in input.shape[-ndims:])
     valid_coords, window_spans, out_spatial = _build_sliding_windows(
         in_spatial, k, s, p, d, ceil_mode
     )
     out_shape = lead_shape + out_spatial
+
+    if (
+        count_include_pad
+        and divisor_override is None
+        and (
+            _tracer.is_tracing
+            or (
+                config.eager_mode
+                and not input.requires_grad
+                and not ceil_mode
+                and all(pm == 0 for pm in p)
+            )
+        )
+    ):
+        pad_pairs = tuple(
+            (
+                p[m],
+                max(
+                    p[m],
+                    (out_spatial[m] - 1) * s[m] + k[m] - in_spatial[m] - p[m],
+                ),
+            )
+            for m in range(ndims)
+        )
+        x_ch = zero_torch.unsqueeze(input, -1)
+        if _tracer.is_tracing:
+            with _traced_mode_if_active():
+                w_cfg = _prepare_pool_config(len(x_ch.shape), len(k), k, s, pad_pairs)
+                sum_win = _ops.reduce_window(x_ch._tensor, 0.0, "sum", w_cfg)
+            win_vol = float(functools.reduce(operator.mul, k, 1))
+            pooled_tr = (
+                _wrap(
+                    sum_win
+                    if isinstance(sum_win, _SwitcherooTensor)
+                    else _to_tensor(sum_win)
+                )
+                / win_vol
+            )
+            return zero_torch.reshape(pooled_tr, out_shape)
+        pooled = _ops.avg_pool(
+            x_ch._tensor, window_shape=k, strides=s, padding=pad_pairs
+        )
+        pooled_t = (
+            pooled if isinstance(pooled, _SwitcherooTensor) else _to_tensor(pooled)
+        )
+        return zero_torch.reshape(_wrap(pooled_t), out_shape)
 
     if not config.eager_mode:
         return _wrap(
@@ -409,12 +497,14 @@ def _avg_pool_nd(
             )
         )
 
-    batch_channels = functools.reduce(operator.mul, lead_shape, 1)
+    batch_channels = functools.reduce(
+        operator.mul, (int(d_sz) for d_sz in lead_shape), 1
+    )
     spatial_numel = functools.reduce(operator.mul, in_spatial, 1)
     strides_in = _spatial_strides(in_spatial)
-    channels = _extract_flat_channels(input, batch_channels, spatial_numel)
 
-    window_specs: list[tuple[list[int], float]] = []
+    raw_windows: list[list[int]] = []
+    denoms: list[float] = []
     out_ranges: list[list[int]] = [list(range(o)) for o in out_spatial]
     for o_tuple in itertools.product(*out_ranges):
         win_coords = [valid_coords[m][o_tuple[m]] for m in range(ndims)]
@@ -431,15 +521,26 @@ def _avg_pool_nd(
             denom = float(span_prod)
         else:
             denom = float(max(1, len(flat_idxs)))
-        window_specs.append((flat_idxs, denom))
+        raw_windows.append(flat_idxs)
+        denoms.append(denom)
 
-    out_vals: list[float] = []
-    for row in channels:
-        for flat_idxs, denom in window_specs:
-            total = sum(row[fi] for fi in flat_idxs)
-            out_vals.append(total / denom)
+    out_numel = len(raw_windows)
+    max_win = max(len(w) for w in raw_windows)
+    padded_idxs: list[int] = []
+    weights_rows: list[list[float]] = []
+    for w_idxs, denom in zip(raw_windows, denoms):
+        pad_len = max_win - len(w_idxs)
+        padded_idxs.extend(w_idxs + [0] * pad_len)
+        weights_rows.append([1.0 / denom] * len(w_idxs) + [0.0] * pad_len)
 
-    return zero_torch.reshape(Tensor(out_vals, dtype=input.dtype), out_shape)
+    flat_in = zero_torch.reshape(input, (batch_channels, spatial_numel))
+    gathered_2d = zero_torch.index_select(
+        flat_in, 1, Tensor(padded_idxs, dtype=DType.int64)
+    )
+    gathered_3d = zero_torch.reshape(gathered_2d, (batch_channels, out_numel, max_win))
+    weight_t = Tensor([weights_rows], dtype=input.dtype)
+    pooled_vals = zero_torch.sum(gathered_3d * weight_t, dim=-1)
+    return zero_torch.reshape(pooled_vals, out_shape)
 
 
 def _lp_pool_nd(
@@ -547,26 +648,29 @@ def _fractional_max_pool_nd(
             return pooled_node, idx_node
         return pooled_node
 
-    batch_channels = functools.reduce(operator.mul, lead_shape, 1)
-    spatial_numel = functools.reduce(operator.mul, in_spatial, 1)
-    strides_in = _spatial_strides(in_spatial)
-    channels = _extract_flat_channels(input, batch_channels, spatial_numel)
+    batch_channels = functools.reduce(operator.mul, (int(d) for d in lead_shape), 1)
+    spatial_numel = functools.reduce(operator.mul, (int(d) for d in in_spatial), 1)
+    strides_in = _spatial_strides(tuple(int(d) for d in in_spatial))
+    flat_in = zero_torch.reshape(input, (batch_channels, spatial_numel))
 
-    if _random_samples is not None:
-        raw_samples = _to_float_list(_random_samples)
-    else:
-        rand_t = zero_torch.rand((batch_channels, ndims))
-        raw_samples = _to_float_list(rand_t)
+    samples_t = (
+        _random_samples
+        if _random_samples is not None
+        else zero_torch.rand((batch_channels, ndims))
+    )
+    samples_numel = max(1, int(samples_t.numel()))
+    samples_flat = zero_torch.reshape(samples_t, (samples_numel,))
 
-    out_vals: list[float] = []
-    out_idxs: list[int] = []
-    for b, row in enumerate(channels):
+    per_channel_vals: list[Tensor] = []
+    per_channel_idxs: list[Tensor] = []
+    for b in range(batch_channels):
         b_coords: list[list[list[int]]] = []
         for m in range(ndims):
-            u_idx = (b * ndims + m) % max(1, len(raw_samples))
-            u = raw_samples[u_idx] if raw_samples else 0.5
-            in_len = in_spatial[m]
-            out_len = out_spatial[m]
+            u_idx = (b * ndims + m) % samples_numel
+            raw_u = samples_flat[u_idx].item()
+            u = float(raw_u) if isinstance(raw_u, (int, float)) else 0.5
+            in_len = int(in_spatial[m])
+            out_len = int(out_spatial[m])
             km = min(k[m], in_len)
             alpha = (in_len - km) / float(out_len - 1) if out_len > 1 else 0.0
             dim_wins: list[list[int]] = []
@@ -580,24 +684,37 @@ def _fractional_max_pool_nd(
                 dim_wins.append(list(range(start, start + km)))
             b_coords.append(dim_wins)
 
-        for win_coords in itertools.product(*b_coords):
-            flat_idxs = [
+        win_list = [
+            [
                 sum(c_m * strides_in[m] for m, c_m in enumerate(pt))
                 for pt in itertools.product(*win_coords)
             ]
-            best_idx = flat_idxs[0]
-            best_val = row[best_idx]
-            for fi in flat_idxs[1:]:
-                val = row[fi]
-                if val > best_val:
-                    best_val = val
-                    best_idx = fi
-            out_vals.append(best_val)
-            out_idxs.append(best_idx)
+            for win_coords in itertools.product(*b_coords)
+        ]
+        out_numel_b = len(win_list)
+        win_sz = len(win_list[0])
+        idx_vec = Tensor([fi for w in win_list for fi in w], dtype=DType.int64)
+        row_t = flat_in[b]
+        gathered = zero_torch.reshape(
+            zero_torch.index_select(row_t, 0, idx_vec), (out_numel_b, win_sz)
+        )
+        per_channel_vals.append(zero_torch.max(gathered, dim=-1))
+        if return_indices:
+            local_pos = zero_torch.argmax(gathered, dim=-1, keepdim=True)
+            win_mat = Tensor(win_list, dtype=DType.int64)
+            per_channel_idxs.append(
+                zero_torch.reshape(
+                    zero_torch.gather(win_mat, 1, local_pos), (out_numel_b,)
+                )
+            )
 
-    out_tensor = zero_torch.reshape(Tensor(out_vals, dtype=input.dtype), out_shape)
+    out_tensor = zero_torch.reshape(
+        zero_torch.stack(per_channel_vals, dim=0), out_shape
+    )
     if return_indices:
-        idx_tensor = zero_torch.reshape(Tensor(out_idxs, dtype=DType.Int64), out_shape)
+        idx_tensor = zero_torch.reshape(
+            zero_torch.stack(per_channel_idxs, dim=0), out_shape
+        )
         return out_tensor, idx_tensor
     return out_tensor
 
@@ -662,21 +779,33 @@ def _max_unpool_nd(
             )
         )
 
-    batch_channels = functools.reduce(operator.mul, lead_shape, 1)
-    in_numel = functools.reduce(operator.mul, in_spatial, 1)
+    batch_channels = functools.reduce(operator.mul, (int(d) for d in lead_shape), 1)
+    in_numel = functools.reduce(operator.mul, (int(d) for d in in_spatial), 1)
     out_numel = functools.reduce(operator.mul, out_spatial, 1)
 
-    val_channels = _extract_flat_channels(input, batch_channels, in_numel)
-    idx_channels = _extract_flat_channels(indices, batch_channels, in_numel)
-
-    out_flat: list[float] = []
-    for v_row, i_row in zip(val_channels, idx_channels):
-        buf = [0.0] * out_numel
-        for val, raw_idx in zip(v_row, i_row):
-            buf[int(raw_idx)] = val
-        out_flat.extend(buf)
-
-    return zero_torch.reshape(Tensor(out_flat, dtype=input.dtype), out_shape)
+    flat_vals = zero_torch.reshape(input, (batch_channels, in_numel, 1))
+    flat_idx = zero_torch.reshape(
+        zero_torch.cast(indices, DType.int64), (batch_channels, in_numel, 1)
+    )
+    classes = zero_torch.reshape(
+        zero_torch.arange(0, out_numel, dtype=DType.int64), (1, 1, out_numel)
+    )
+    matches = flat_idx == classes
+    step_ids = zero_torch.reshape(
+        zero_torch.arange(1, in_numel + 1, dtype=DType.int64), (1, in_numel, 1)
+    )
+    zeros_steps = zero_torch.zeros(
+        (batch_channels, in_numel, out_numel), dtype=DType.int64
+    )
+    last_step = zero_torch.max(
+        zero_torch.where(matches, step_ids, zeros_steps), dim=1, keepdim=True
+    )
+    chosen = (last_step > 0) & (step_ids == last_step)
+    zeros_vals = zero_torch.zeros(
+        (batch_channels, in_numel, out_numel), dtype=input.dtype
+    )
+    scattered = zero_torch.sum(zero_torch.where(chosen, flat_vals, zeros_vals), dim=1)
+    return zero_torch.reshape(scattered, out_shape)
 
 
 def adaptive_avg_pool1d(input: Tensor, output_size: OptSize1d) -> Tensor:
@@ -977,11 +1106,8 @@ def max_pool1d(
     s = k if stride is None else _normalize_tuple(stride, 1)
     p = _normalize_tuple(padding, 1)
     d = _normalize_tuple(dilation, 1)
-    valid_coords, _, out_spatial = _build_sliding_windows(
-        input.shape[-1:], k, s, p, d, ceil_mode
-    )
-    return _max_pool_from_coord_windows(
-        input, valid_coords, out_spatial, return_indices, "MaxPool1D"
+    return _compiler_max_pool_nd(
+        input, k, s, p, d, ceil_mode, return_indices, "MaxPool1D"
     )
 
 
@@ -1012,11 +1138,8 @@ def max_pool2d(
     s = k if stride is None else _normalize_tuple(stride, 2)
     p = _normalize_tuple(padding, 2)
     d = _normalize_tuple(dilation, 2)
-    valid_coords, _, out_spatial = _build_sliding_windows(
-        input.shape[-2:], k, s, p, d, ceil_mode
-    )
-    return _max_pool_from_coord_windows(
-        input, valid_coords, out_spatial, return_indices, "MaxPool2D"
+    return _compiler_max_pool_nd(
+        input, k, s, p, d, ceil_mode, return_indices, "MaxPool2D"
     )
 
 
@@ -1047,11 +1170,8 @@ def max_pool3d(
     s = k if stride is None else _normalize_tuple(stride, 3)
     p = _normalize_tuple(padding, 3)
     d = _normalize_tuple(dilation, 3)
-    valid_coords, _, out_spatial = _build_sliding_windows(
-        input.shape[-3:], k, s, p, d, ceil_mode
-    )
-    return _max_pool_from_coord_windows(
-        input, valid_coords, out_spatial, return_indices, "MaxPool3D"
+    return _compiler_max_pool_nd(
+        input, k, s, p, d, ceil_mode, return_indices, "MaxPool3D"
     )
 
 
@@ -1241,25 +1361,31 @@ def unfold(
             )
         )
 
-    batch_size = functools.reduce(operator.mul, batch_shape, 1)
-    planes = _extract_flat_channels(input, batch_size * c_in, h_in * w_in)
+    batch_size = functools.reduce(operator.mul, (int(d) for d in batch_shape), 1)
+    padded = zero_torch.reshape(input, (batch_size, int(c_in), int(h_in), int(w_in)))
+    if ph > 0:
+        z_h = zero_torch.zeros(
+            (batch_size, int(c_in), ph, int(w_in)), dtype=input.dtype
+        )
+        padded = zero_torch.concatenate([z_h, padded, z_h], dim=2)
+    if pw > 0:
+        cur_h = int(padded.shape[2])
+        z_w = zero_torch.zeros((batch_size, int(c_in), cur_h, pw), dtype=input.dtype)
+        padded = zero_torch.concatenate([z_w, padded, z_w], dim=3)
 
-    out_vals: list[float] = []
-    for n in range(batch_size):
-        for c in range(c_in):
-            plane = planes[n * c_in + c]
-            for i in range(kh):
-                for j in range(kw):
-                    for ho in range(h_out):
-                        h_coord = ho * sh - ph + i * dh
-                        for wo in range(w_out):
-                            w_coord = wo * sw - pw + j * dw
-                            if 0 <= h_coord < h_in and 0 <= w_coord < w_in:
-                                out_vals.append(plane[h_coord * w_in + w_coord])
-                            else:
-                                out_vals.append(0.0)
-
-    return zero_torch.reshape(Tensor(out_vals, dtype=input.dtype), out_shape)
+    patches: list[Tensor] = []
+    for i in range(kh):
+        h_start = i * dh
+        h_stop = h_start + h_out * sh
+        for j in range(kw):
+            w_start = j * dw
+            w_stop = w_start + w_out * sw
+            patch = padded[:, :, h_start:h_stop:sh, w_start:w_stop:sw]
+            patches.append(
+                zero_torch.reshape(patch, (batch_size, int(c_in), 1, num_blocks))
+            )
+    stacked = zero_torch.concatenate(patches, dim=2)
+    return zero_torch.reshape(stacked, out_shape)
 
 
 def fold(
@@ -1314,26 +1440,39 @@ def fold(
 
     h_blocks = _pool_out_dim(h_out_img, kh, sh, ph, dh, False)
     w_blocks = _pool_out_dim(w_out_img, kw, sw, pw, dw, False)
-    batch_size = functools.reduce(operator.mul, batch_shape, 1)
-    rows = _extract_flat_channels(input, batch_size * c_kh_kw, num_blocks)
-
+    batch_size = functools.reduce(operator.mul, (int(d) for d in batch_shape), 1)
     img_numel = h_out_img * w_out_img
-    out_vals: list[float] = []
-    for n in range(batch_size):
-        for c in range(c_out):
-            plane = [0.0] * img_numel
-            for i in range(kh):
-                for j in range(kw):
-                    row = rows[(n * c_out + c) * (kh * kw) + i * kw + j]
-                    for ho in range(h_blocks):
-                        h_coord = ho * sh - ph + i * dh
-                        if 0 <= h_coord < h_out_img:
-                            for wo in range(w_blocks):
-                                w_coord = wo * sw - pw + j * dw
-                                if 0 <= w_coord < w_out_img:
-                                    plane[h_coord * w_out_img + w_coord] += row[
-                                        ho * w_blocks + wo
-                                    ]
-            out_vals.extend(plane)
+    patch_cols = kh * kw * int(num_blocks)
 
-    return zero_torch.reshape(Tensor(out_vals, dtype=input.dtype), out_shape)
+    src_indices: list[int] = []
+    dst_indices: list[int] = []
+    for i in range(kh):
+        for j in range(kw):
+            k_off = (i * kw + j) * int(num_blocks)
+            for ho in range(h_blocks):
+                h_coord = ho * sh - ph + i * dh
+                if 0 <= h_coord < h_out_img:
+                    for wo in range(w_blocks):
+                        w_coord = wo * sw - pw + j * dw
+                        if 0 <= w_coord < w_out_img:
+                            src_indices.append(k_off + ho * w_blocks + wo)
+                            dst_indices.append(h_coord * w_out_img + w_coord)
+
+    flat_blocks = zero_torch.reshape(input, (batch_size * int(c_out), patch_cols))
+    if not src_indices:
+        return zero_torch.zeros(out_shape, dtype=input.dtype)
+
+    selected = zero_torch.index_select(
+        flat_blocks, 1, Tensor(src_indices, dtype=DType.int64)
+    )
+    dst_col = zero_torch.unsqueeze(Tensor(dst_indices, dtype=DType.int64), 1)
+    pix_row = zero_torch.unsqueeze(
+        zero_torch.arange(0, img_numel, dtype=DType.int64), 0
+    )
+    scatter_mat = zero_torch.where(
+        dst_col == pix_row,
+        zero_torch.ones((len(dst_indices), img_numel), dtype=input.dtype),
+        zero_torch.zeros((len(dst_indices), img_numel), dtype=input.dtype),
+    )
+    folded = zero_torch.matmul(selected, scatter_mat)
+    return zero_torch.reshape(folded, out_shape)

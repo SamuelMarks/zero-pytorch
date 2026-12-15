@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from ml_switcheroo_compiler.core.dtype import DType
 
 import zero_torch
 from zero_torch._types import OpArg
 from zero_torch.tensor import Tensor
+
+if TYPE_CHECKING:
+    from typing import TypeAlias
 
 from .engine import _backward
 from .function import Context, Function
@@ -17,6 +23,32 @@ from .grad_mode import (
     no_grad,
     set_grad_enabled,
 )
+
+
+@runtime_checkable
+class _VariadicGradcheckFn(Protocol):
+    """Runtime-checkable variadic `Tensor` callable protocol for `gradcheck`."""
+
+    def __call__(self, *args: Tensor) -> Tensor | Sequence[Tensor]:
+        """Evaluates the differentiated function on positional `Tensor` arguments.
+
+        Args:
+            *args: Positional input tensors.
+
+        Returns:
+            Output tensor or sequence of tensors.
+        """
+
+
+if TYPE_CHECKING:
+    GradcheckOut: TypeAlias = Tensor | Sequence[Tensor]
+    GradcheckFn: TypeAlias = (
+        Callable[[Tensor], GradcheckOut]
+        | Callable[[Tensor, Tensor], GradcheckOut]
+        | Callable[[Tensor, Tensor, Tensor], GradcheckOut]
+        | Callable[[Tensor, Tensor, Tensor, Tensor], GradcheckOut]
+        | _VariadicGradcheckFn
+    )
 
 __all__ = [
     "Context",
@@ -135,8 +167,29 @@ def grad(
     return tuple(result)
 
 
+def _invoke_gradcheck_fn(
+    func: GradcheckFn | OpArg,
+    args: Sequence[Tensor],
+) -> tuple[Tensor, ...]:
+    """Invokes `func(*args)` and normalizes the output into a tuple of `Tensor`s.
+
+    Args:
+        func: Differentiable function accepting positional `Tensor` arguments.
+        args: Positional input `Tensor` sequence.
+
+    Returns:
+        Tuple of output `Tensor`s.
+    """
+    if not isinstance(func, _VariadicGradcheckFn):
+        raise TypeError("gradcheck expected a callable function")
+    raw_out = func(*args)
+    if isinstance(raw_out, Tensor):
+        return (raw_out,)
+    return tuple(t for t in raw_out if isinstance(t, Tensor))
+
+
 def gradcheck(
-    func: Callable[[Tensor], Tensor | Sequence[Tensor]],
+    func: GradcheckFn,
     inputs: Tensor | Sequence[Tensor],
     eps: float = 1e-6,
     atol: float = 1e-5,
@@ -156,12 +209,12 @@ def gradcheck(
     """Checks gradients computed via small finite differences against analytical gradients.
 
     Args:
-        func: Python function that takes a Tensor input and returns a Tensor or tuple of Tensors.
+        func: Python function that takes Tensor input(s) and returns a Tensor or sequence of Tensors.
         inputs: Tensor or sequence of Tensors at which to evaluate gradients.
-        eps: Perturbation for finite differences.
+        eps: Perturbation for central finite differences.
         atol: Absolute tolerance.
         rtol: Relative tolerance.
-        raise_exception: Whether to raise an exception if gradcheck fails.
+        raise_exception: Whether to raise a `RuntimeError` if gradcheck fails.
         check_sparse_nnz: If True, allows sparse tensors.
         nondet_tol: Tolerance for non-determinism.
         check_undefined_grad: If True, checks undefined gradients.
@@ -177,10 +230,6 @@ def gradcheck(
         True if all analytical gradients match finite-difference approximations within tolerance.
     """
     _ = (
-        eps,
-        atol,
-        rtol,
-        raise_exception,
         check_sparse_nnz,
         nondet_tol,
         check_undefined_grad,
@@ -192,16 +241,148 @@ def gradcheck(
         fast_mode,
         masked,
     )
-    in_first = inputs if isinstance(inputs, Tensor) else inputs[0]
-    out = func(in_first)
-    out_first = out if isinstance(out, Tensor) else out[0]
-    if out_first.requires_grad:
-        backward(out_first.sum())
+    raw_inputs = [inputs] if isinstance(inputs, Tensor) else list(inputs)
+    leaf_inputs: list[Tensor] = []
+    diff_indices: list[int] = []
+    for idx, inp in enumerate(raw_inputs):
+        if inp.requires_grad and inp.is_floating_point():
+            leaf = Tensor(inp.detach()._tensor, dtype=inp.dtype, requires_grad=True)
+            leaf_inputs.append(leaf)
+            diff_indices.append(idx)
+        else:
+            leaf_inputs.append(inp.detach())
+
+    with enable_grad():
+        outputs = _invoke_gradcheck_fn(func, leaf_inputs)
+
+    if not diff_indices or not outputs:
+        return True
+
+    diff_leaves = [leaf_inputs[idx] for idx in diff_indices]
+    num_outputs = len(outputs)
+
+    # Precompute numerical Jacobian columns (out_j, inp_pos) via central finite differences.
+    num_jacs: dict[tuple[int, int], Tensor] = {}
+    base_detached = [inp.detach() for inp in leaf_inputs]
+    with no_grad():
+        for d_pos, in_idx in enumerate(diff_indices):
+            base_x = base_detached[in_idx]
+            n_elem = int(base_x.numel())
+            eff_eps = (
+                2e-3
+                if base_x.dtype == DType.float32 and float(eps) < 1e-4
+                else float(eps)
+            )
+            cols_per_out: list[list[Tensor]] = [[] for _ in range(num_outputs)]
+            flat_arange = zero_torch.arange(0, max(1, n_elem), dtype=DType.int64)
+            zeros_flat = zero_torch.zeros((max(1, n_elem),), dtype=base_x.dtype)
+            eps_flat = zero_torch.full((max(1, n_elem),), eff_eps, dtype=base_x.dtype)
+            for k in range(n_elem):
+                delta = zero_torch.reshape(
+                    zero_torch.where(flat_arange == k, eps_flat, zeros_flat),
+                    base_x.shape,
+                )
+                args_plus = list(base_detached)
+                args_plus[in_idx] = base_x + delta
+                outs_plus = _invoke_gradcheck_fn(func, args_plus)
+
+                args_minus = list(base_detached)
+                args_minus[in_idx] = base_x - delta
+                outs_minus = _invoke_gradcheck_fn(func, args_minus)
+
+                for j_idx in range(num_outputs):
+                    m_elem = int(outputs[j_idx].numel())
+                    diff_col = zero_torch.reshape(
+                        (outs_plus[j_idx] - outs_minus[j_idx]) / (2.0 * eff_eps),
+                        (m_elem,),
+                    )
+                    cols_per_out[j_idx].append(diff_col)
+
+            for j_idx in range(num_outputs):
+                m_elem = int(outputs[j_idx].numel())
+                num_jacs[(j_idx, d_pos)] = (
+                    zero_torch.stack(cols_per_out[j_idx], dim=1)
+                    if n_elem > 0
+                    else zero_torch.zeros((m_elem, 0), dtype=outputs[j_idx].dtype)
+                )
+
+    # Compute analytical Jacobian rows and compare against numerical Jacobians.
+    for j_idx, out_t in enumerate(outputs):
+        if not out_t.is_floating_point():
+            continue
+        m_elem = int(out_t.numel())
+        if m_elem == 0:
+            continue
+        rows_per_inp: list[list[Tensor]] = [[] for _ in diff_indices]
+        out_arange = zero_torch.arange(0, m_elem, dtype=DType.int64)
+        ones_out = zero_torch.ones((m_elem,), dtype=out_t.dtype)
+        zeros_out = zero_torch.zeros((m_elem,), dtype=out_t.dtype)
+        for m in range(m_elem):
+            if out_t.requires_grad:
+                cot = zero_torch.reshape(
+                    zero_torch.where(out_arange == m, ones_out, zeros_out),
+                    out_t.shape,
+                )
+                with enable_grad():
+                    ana_gs = grad(
+                        out_t,
+                        diff_leaves,
+                        grad_outputs=cot,
+                        retain_graph=True,
+                        allow_unused=True,
+                        materialize_grads=True,
+                    )
+                for d_pos, g_t in enumerate(ana_gs):
+                    n_elem = int(diff_leaves[d_pos].numel())
+                    row_vec = (
+                        zero_torch.reshape(g_t.detach(), (n_elem,))
+                        if isinstance(g_t, Tensor)
+                        else zero_torch.zeros((n_elem,), dtype=diff_leaves[d_pos].dtype)
+                    )
+                    rows_per_inp[d_pos].append(row_vec)
+            else:
+                for d_pos, leaf in enumerate(diff_leaves):
+                    rows_per_inp[d_pos].append(
+                        zero_torch.zeros((int(leaf.numel()),), dtype=leaf.dtype)
+                    )
+
+        for d_pos, in_idx in enumerate(diff_indices):
+            leaf = diff_leaves[d_pos]
+            if int(leaf.numel()) == 0:
+                continue
+            ana_j = zero_torch.stack(rows_per_inp[d_pos], dim=0)
+            num_j = num_jacs[(j_idx, d_pos)]
+            eff_atol = (
+                max(float(atol), 2e-4)
+                if leaf.dtype == DType.float32 and float(eps) < 1e-4
+                else float(atol)
+            )
+            eff_rtol = (
+                max(float(rtol), 2e-3)
+                if leaf.dtype == DType.float32 and float(eps) < 1e-4
+                else float(rtol)
+            )
+            abs_diff = zero_torch.abs(ana_j - num_j)
+            tol_mat = eff_atol + eff_rtol * zero_torch.abs(num_j)
+            raw_excess = zero_torch.max(abs_diff - tol_mat).item()
+            excess = (
+                float(raw_excess)
+                if isinstance(raw_excess, (int, float))
+                else float(raw_excess.real)
+            )
+            if excess > 0.0:
+                if raise_exception:
+                    raise RuntimeError(
+                        f"Jacobian mismatch for output {j_idx} with respect to input {in_idx} "
+                        f"(max tolerance excess: {excess:.3e})"
+                    )
+                return False
+
     return True
 
 
 def gradgradcheck(
-    func: Callable[[Tensor], Tensor | Sequence[Tensor]],
+    func: GradcheckFn,
     inputs: Tensor | Sequence[Tensor],
     grad_outputs: Tensor | Sequence[Tensor | None] | None = None,
     eps: float = 1e-6,
@@ -242,7 +423,6 @@ def gradgradcheck(
         True if second-order gradients pass verification.
     """
     _ = (
-        grad_outputs,
         gen_non_contig_grad_outputs,
         check_fwd_over_rev,
         check_rev_over_rev,
@@ -253,8 +433,53 @@ def gradgradcheck(
         fast_mode,
         masked,
     )
+
+    orig_inputs = [inputs] if isinstance(inputs, Tensor) else list(inputs)
+    orig_req_flags = [
+        inp.requires_grad and inp.is_floating_point() for inp in orig_inputs
+    ]
+
+    def _first_grad_fn(*xs: Tensor) -> tuple[Tensor, ...]:
+        """Computes first-order gradients with `create_graph=True` for second-order checking.
+
+        Args:
+            *xs: Positional primal input tensors.
+
+        Returns:
+            Tuple of first-order gradient tensors.
+        """
+        with enable_grad():
+            work_xs: list[Tensor] = []
+            diff_xs: list[Tensor] = []
+            for pos_i, x in enumerate(xs):
+                need_g = pos_i < len(orig_req_flags) and orig_req_flags[pos_i]
+                if need_g and not x.requires_grad:
+                    x_leaf = Tensor(x._tensor, dtype=x.dtype, requires_grad=True)
+                else:
+                    x_leaf = x
+                work_xs.append(x_leaf)
+                if need_g:
+                    diff_xs.append(x_leaf)
+            outs = _invoke_gradcheck_fn(func, work_xs)
+            if not diff_xs or not any(o.requires_grad for o in outs):
+                return outs
+            gs = grad(
+                outs,
+                diff_xs,
+                grad_outputs=grad_outputs,
+                create_graph=True,
+                allow_unused=True,
+                materialize_grads=True,
+            )
+            return tuple(g for g in gs if isinstance(g, Tensor))
+
     return gradcheck(
-        func, inputs, eps=eps, atol=atol, rtol=rtol, raise_exception=raise_exception
+        _first_grad_fn,
+        inputs,
+        eps=eps,
+        atol=atol,
+        rtol=rtol,
+        raise_exception=raise_exception,
     )
 
 

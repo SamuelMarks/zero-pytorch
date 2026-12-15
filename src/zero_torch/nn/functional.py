@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import functools
-import itertools
 import math
 import operator
 from collections.abc import Callable, Sequence
 
 import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core import config
-from ml_switcheroo_compiler.ops.base import get_op
+from ml_switcheroo_compiler.core.dtype import DType
 from ml_switcheroo_compiler.ops.configs import ConvConfig
 from ml_switcheroo_compiler.ops.nn.normalization import (
     group_norm as _compiler_group_norm,
 )
 from ml_switcheroo_compiler.ops.reductions.api_utils import _emit_reduction_node
 from ml_switcheroo_compiler.ops.shape.indexing import where as _where
+from ml_switcheroo_compiler.ops.shape.utils import _emit_shape_node
 
 import zero_torch
+from zero_torch._tensor_views import _to_compiler_shape
 from zero_torch._types import (
     OpArg,
     OptSize2d,
@@ -31,6 +32,7 @@ from zero_torch._types import (
     Size3d,
 )
 from zero_torch.tensor import Tensor, _to_tensor, _wrap
+from zero_torch.tracing import _tracer
 
 from .functional_dropout import (
     alpha_dropout as _fp_alpha_dropout,
@@ -50,9 +52,8 @@ from .functional_dropout import (
 from .functional_dropout import (
     feature_alpha_dropout as _fp_feature_alpha_dropout,
 )
-from .functional_norm import (
-    batch_norm as _fp_batch_norm,
-)
+from .functional_norm import apply_rotary_emb
+from .functional_norm import batch_norm as _fp_batch_norm
 from .functional_norm import (
     instance_norm as _fp_instance_norm,
 )
@@ -191,13 +192,21 @@ def conv2d(
     Returns:
         Convolved 4D tensor.
     """
-    input_t = _to_tensor(input)
-    weight_t = _to_tensor(weight)
     s = _normalize_tuple(stride, 2)
     d = _normalize_tuple(dilation, 2)
-    k = (weight.shape[-2], weight.shape[-1])
+    k = (int(weight.shape[-2]), int(weight.shape[-1]))
     pad_pairs = _conv_pad_pairs(padding, k, d, 2)
+    if not _tracer.is_tracing and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
+        from zero_torch.autograd.math_ops import ConvBackward
 
+        return ConvBackward.apply(input, weight, bias, s, pad_pairs, d, groups)
+
+    input_t = _to_tensor(input)
+    weight_t = _to_tensor(weight)
     res = _ops.conv_general_dilated(
         input_t,
         weight_t,
@@ -239,13 +248,21 @@ def conv1d(
     Returns:
         Convolved 3D tensor.
     """
-    input_t = _to_tensor(input)
-    weight_t = _to_tensor(weight)
     s = _normalize_tuple(stride, 1)
     d = _normalize_tuple(dilation, 1)
-    k = (weight.shape[-1],)
+    k = (int(weight.shape[-1]),)
     pad_pairs = _conv_pad_pairs(padding, k, d, 1)
+    if not _tracer.is_tracing and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
+        from zero_torch.autograd.math_ops import ConvBackward
 
+        return ConvBackward.apply(input, weight, bias, s, pad_pairs, d, groups)
+
+    input_t = _to_tensor(input)
+    weight_t = _to_tensor(weight)
     res = _ops.conv_general_dilated(
         input_t,
         weight_t,
@@ -287,13 +304,21 @@ def conv3d(
     Returns:
         Convolved 5D tensor.
     """
-    input_t = _to_tensor(input)
-    weight_t = _to_tensor(weight)
     s = _normalize_tuple(stride, 3)
     d = _normalize_tuple(dilation, 3)
-    k = (weight.shape[-3], weight.shape[-2], weight.shape[-1])
+    k = (int(weight.shape[-3]), int(weight.shape[-2]), int(weight.shape[-1]))
     pad_pairs = _conv_pad_pairs(padding, k, d, 3)
+    if not _tracer.is_tracing and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
+        from zero_torch.autograd.math_ops import ConvBackward
 
+        return ConvBackward.apply(input, weight, bias, s, pad_pairs, d, groups)
+
+    input_t = _to_tensor(input)
+    weight_t = _to_tensor(weight)
     res = _ops.conv_general_dilated(
         input_t,
         weight_t,
@@ -362,7 +387,6 @@ def _conv_transpose_nd(
     )
 
     batch_size = x.shape[0]
-    in_ch = x.shape[1]
     in_spatial = x.shape[2:]
     out_ch_per_group = w.shape[1]
     out_ch = out_ch_per_group * groups
@@ -391,56 +415,18 @@ def _conv_transpose_nd(
             )
         )
 
-    in_spatial_numel = functools.reduce(operator.mul, in_spatial, 1)
-    out_spatial_numel = functools.reduce(operator.mul, out_spatial, 1)
-    k_numel = functools.reduce(operator.mul, k, 1)
+    from zero_torch.autograd.math_ops import _conv_transpose_eager_nd
 
-    in_strides = [1] * ndims
-    out_strides = [1] * ndims
-    k_strides = [1] * ndims
-    for m in range(ndims - 2, -1, -1):
-        in_strides[m] = in_strides[m + 1] * in_spatial[m + 1]
-        out_strides[m] = out_strides[m + 1] * out_spatial[m + 1]
-        k_strides[m] = k_strides[m + 1] * k[m + 1]
-
-    x_flat = _to_float_list(x)
-    w_flat = _to_float_list(w)
-    b_flat = _to_float_list(bias) if bias is not None else [0.0] * out_ch
-
-    in_ch_per_group = in_ch // groups
-    out_buf: list[float] = []
-    for _ in range(batch_size):
-        for oc in range(out_ch):
-            out_buf.extend([b_flat[oc]] * out_spatial_numel)
-
-    in_coords_list = list(itertools.product(*(range(sz) for sz in in_spatial)))
-    k_coords_list = list(itertools.product(*(range(sz) for sz in k)))
-
-    transitions: list[tuple[int, int, int]] = []
-    for i_pt in in_coords_list:
-        in_offset = sum(i_pt[m] * in_strides[m] for m in range(ndims))
-        for r_pt in k_coords_list:
-            out_coords = [i_pt[m] * s[m] - p[m] + r_pt[m] * d[m] for m in range(ndims)]
-            if all(0 <= out_coords[m] < out_spatial[m] for m in range(ndims)):
-                out_offset = sum(out_coords[m] * out_strides[m] for m in range(ndims))
-                k_offset = sum(r_pt[m] * k_strides[m] for m in range(ndims))
-                transitions.append((in_offset, k_offset, out_offset))
-
-    for n in range(batch_size):
-        for g in range(groups):
-            for ic_g in range(in_ch_per_group):
-                ic = g * in_ch_per_group + ic_g
-                x_base = (n * in_ch + ic) * in_spatial_numel
-                for oc_g in range(out_ch_per_group):
-                    oc = g * out_ch_per_group + oc_g
-                    w_base = (ic * out_ch_per_group + oc_g) * k_numel
-                    out_base = (n * out_ch + oc) * out_spatial_numel
-                    for in_off, k_off, out_off in transitions:
-                        out_buf[out_base + out_off] += (
-                            x_flat[x_base + in_off] * w_flat[w_base + k_off]
-                        )
-
-    return zero_torch.reshape(Tensor(out_buf, dtype=x.dtype), out_shape)
+    return _conv_transpose_eager_nd(
+        x,
+        w,
+        bias,
+        tuple(int(sz) for sz in out_spatial),
+        s,
+        p,
+        d,
+        groups,
+    )
 
 
 def relu(
@@ -462,6 +448,16 @@ def relu(
     """
     _ = (inplace, args, kwargs)
     x = _extract_tensor(input)
+    if _tracer.is_tracing:
+        return _wrap(
+            _emit_shape_node(
+                "Relu",
+                [_to_tensor(x)],
+                {},
+                _to_compiler_shape(x.shape),
+                x.dtype,
+            )
+        )
     if x.requires_grad:
         from ..autograd.math_ops import ReluBackward
 
@@ -493,6 +489,16 @@ def softmax(
     _ = (_stacklevel, dtype, args, kwargs)
     x = _extract_tensor(input)
     eff_dim = dim if isinstance(dim, int) else -1
+    if _tracer.is_tracing:
+        return _wrap(
+            _emit_shape_node(
+                "Softmax",
+                [_to_tensor(x)],
+                {"axis": eff_dim},
+                _to_compiler_shape(x.shape),
+                x.dtype,
+            )
+        )
     if x.requires_grad:
         from ..autograd.math_ops import SoftmaxBackward
 
@@ -531,24 +537,79 @@ def scaled_dot_product_attention(
     Returns:
         Attention output tensor.
     """
-    _ = (dropout_p, is_causal, enable_gqa, kwargs)
+    _ = kwargs
+    if is_causal and attn_mask is not None:
+        raise RuntimeError("Explicit attn_mask should not be set when is_causal=True")
     q = _extract_tensor(query)
     k = key if isinstance(key, Tensor) else q
     v = value if isinstance(value, Tensor) else k
-    d_k = q.shape[-1] if len(q.shape) > 0 else 1
+    d_k = int(q.shape[-1]) if len(q.shape) > 0 else 1
     eff_scale = (
         float(scale)
         if isinstance(scale, (int, float))
         else 1.0 / math.sqrt(max(1, d_k))
     )
-    if len(q.shape) >= 2:
-        k_t = zero_torch.swapaxes(k, -2, -1)
-        scores = zero_torch.matmul(q, k_t) * eff_scale
-        if isinstance(attn_mask, Tensor):
+    if len(q.shape) < 2:
+        return q * eff_scale
+
+    if enable_gqa and len(q.shape) >= 3 and len(k.shape) == len(q.shape):
+        q_heads = int(q.shape[-3])
+        kv_heads = int(k.shape[-3])
+        if kv_heads <= 0 or q_heads % kv_heads != 0:
+            raise ValueError(
+                f"Query heads ({q_heads}) must be divisible by KV heads ({kv_heads}) when enable_gqa=True"
+            )
+        n_rep = q_heads // kv_heads
+        if n_rep > 1:
+            k_exp = zero_torch.unsqueeze(k, -3)
+            k_rep = zero_torch.concatenate([k_exp] * n_rep, dim=-3)
+            k = zero_torch.reshape(
+                k_rep, k.shape[:-3] + (q_heads, k.shape[-2], k.shape[-1])
+            )
+            v_exp = zero_torch.unsqueeze(v, -3)
+            v_rep = zero_torch.concatenate([v_exp] * n_rep, dim=-3)
+            v = zero_torch.reshape(
+                v_rep, v.shape[:-3] + (q_heads, v.shape[-2], v.shape[-1])
+            )
+
+    k_t = zero_torch.swapaxes(k, -2, -1)
+    scores = zero_torch.matmul(q, k_t) * eff_scale
+    if is_causal:
+        l_len = int(q.shape[-2])
+        s_len = int(k.shape[-2])
+        if _tracer.is_tracing:
+            causal_flat = [
+                -1e9 if c_i > r_i else 0.0
+                for r_i in range(l_len)
+                for c_i in range(s_len)
+            ]
+            causal_bias = zero_torch.reshape(
+                Tensor(causal_flat, dtype=scores.dtype),
+                (l_len, s_len),
+            )
+            scores = scores + causal_bias
+        else:
+            row_idx = zero_torch.unsqueeze(
+                zero_torch.arange(0, l_len, dtype=DType.int64), 1
+            )
+            col_idx = zero_torch.unsqueeze(
+                zero_torch.arange(0, s_len, dtype=DType.int64), 0
+            )
+            scores = zero_torch.where(
+                col_idx > row_idx, zero_torch.full_like(scores, -1e9), scores
+            )
+    elif isinstance(attn_mask, Tensor):
+        if attn_mask.dtype == DType.bool:
+            scores = zero_torch.where(
+                attn_mask, scores, zero_torch.full_like(scores, -1e9)
+            )
+        else:
             scores = scores + attn_mask
-        weights = softmax(scores, dim=-1)
-        return zero_torch.matmul(weights, v)
-    return q * eff_scale
+
+    weights = softmax(scores, dim=-1)
+    if dropout_p > 0.0 and not _tracer.is_tracing:
+        weights = dropout(weights, p=float(dropout_p), training=True)
+    return zero_torch.matmul(weights, v)
 
 
 def celu(
@@ -1283,6 +1344,8 @@ def sigmoid(
     """
     _ = (args, kwargs)
     x = _extract_tensor(input)
+    if _tracer.is_tracing:
+        return 1.0 / (1.0 + zero_torch.exp(-x))
     if x.requires_grad:
         from ..autograd.math_ops import SigmoidBackward
 
@@ -1674,7 +1737,7 @@ def log_softmax(
     _ = (_stacklevel, dtype, args, kwargs)
     x = _extract_tensor(input)
     eff_dim = dim if isinstance(dim, int) else -1
-    if x.requires_grad:
+    if not _tracer.is_tracing and x.requires_grad:
         from ..autograd.math_ops import LogSoftmaxBackward
 
         return LogSoftmaxBackward.apply(x, eff_dim)
@@ -1926,7 +1989,7 @@ def tanh(
     """
     _ = (args, kwargs)
     x = _extract_tensor(input)
-    if x.requires_grad:
+    if not _tracer.is_tracing and x.requires_grad:
         from ..autograd.math_ops import TanhBackward
 
         return TanhBackward.apply(x)
@@ -2477,27 +2540,39 @@ def embedding(
             w.copy_(w_renorm)
         w = w_renorm
 
-    emb_dim = w.shape[1]
-    out_shape = idx.shape + (emb_dim,)
-    if not config.eager_mode:
-        return _wrap(
-            _emit_reduction_node(
-                "Embedding",
-                [_to_tensor(w), _to_tensor(idx)],
-                {},
-                out_shape,
-                w.dtype,
-            )
-        )
+    idx_int = (
+        idx
+        if idx.dtype in (DType.int32, DType.int64)
+        else zero_torch.cast(idx, DType.int64)
+    )
+    norm_pad = (
+        (pad_idx_raw if pad_idx_raw >= 0 else int(w.shape[0]) + pad_idx_raw)
+        if isinstance(pad_idx_raw, int)
+        else None
+    )
+    if not _tracer.is_tracing and w.requires_grad:
+        from zero_torch.autograd.math_ops import EmbeddingBackward
 
-    flat_idx = zero_torch.cast(zero_torch.reshape(idx, (-1,)), zero_torch.int32)
-    gathered = _wrap(get_op("Take")()(_to_tensor(w), _to_tensor(flat_idx), axis=0))
-    out = zero_torch.reshape(gathered, out_shape)
-    if isinstance(pad_idx_raw, int):
-        norm_pad = pad_idx_raw if pad_idx_raw >= 0 else w.shape[0] + pad_idx_raw
-        mask = zero_torch.unsqueeze(idx == norm_pad, -1)
-        out = zero_torch.where(mask, zero_torch.zeros_like(out), out)
-    return out
+        return EmbeddingBackward.apply(idx_int, w, norm_pad)
+
+    w_lookup = w
+    if norm_pad is not None:
+        n_rows = int(w.shape[0])
+        if _tracer.is_tracing:
+            keep_flat = [0.0 if r_i == norm_pad else 1.0 for r_i in range(n_rows)]
+            keep_col = zero_torch.reshape(
+                Tensor(keep_flat, dtype=w.dtype),
+                (n_rows, 1),
+            )
+            w_lookup = w * keep_col
+        else:
+            row_ids = zero_torch.unsqueeze(
+                zero_torch.arange(0, n_rows, dtype=DType.int64), 1
+            )
+            w_lookup = zero_torch.where(
+                row_ids == norm_pad, zero_torch.zeros_like(w), w
+            )
+    return _wrap(w_lookup._tensor[idx_int._tensor])
 
 
 def feature_alpha_dropout(
@@ -3352,6 +3427,18 @@ def bilinear(
     return Tensor(0.0)
 
 
+def _as_tensor_pair(res: Tensor | tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor]:
+    """Extracts a `(output, indices)` 2-tuple from a pooling result.
+
+    Args:
+        res: Pooled tensor or `(output, indices)` pair.
+
+    Returns:
+        `(output, indices)` pair of `Tensor`s.
+    """
+    return res if isinstance(res, tuple) else (res, res)
+
+
 def adaptive_max_pool1d_with_indices(
     input: Tensor,
     output_size: Size1d,
@@ -3369,8 +3456,7 @@ def adaptive_max_pool1d_with_indices(
     """
     _ = return_indices
     res = adaptive_max_pool1d(input, output_size, return_indices=True)
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def adaptive_max_pool2d_with_indices(
@@ -3390,8 +3476,7 @@ def adaptive_max_pool2d_with_indices(
     """
     _ = return_indices
     res = adaptive_max_pool2d(input, output_size, return_indices=True)
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def adaptive_max_pool3d_with_indices(
@@ -3411,8 +3496,7 @@ def adaptive_max_pool3d_with_indices(
     """
     _ = return_indices
     res = adaptive_max_pool3d(input, output_size, return_indices=True)
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def max_pool1d_with_indices(
@@ -3442,8 +3526,7 @@ def max_pool1d_with_indices(
     res = max_pool1d(
         input, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True
     )
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def max_pool2d_with_indices(
@@ -3473,8 +3556,7 @@ def max_pool2d_with_indices(
     res = max_pool2d(
         input, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True
     )
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def max_pool3d_with_indices(
@@ -3504,8 +3586,7 @@ def max_pool3d_with_indices(
     res = max_pool3d(
         input, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True
     )
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def fractional_max_pool2d_with_indices(
@@ -3538,8 +3619,7 @@ def fractional_max_pool2d_with_indices(
         return_indices=True,
         _random_samples=_random_samples,
     )
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def fractional_max_pool3d_with_indices(
@@ -3572,8 +3652,7 @@ def fractional_max_pool3d_with_indices(
         return_indices=True,
         _random_samples=_random_samples,
     )
-    assert isinstance(res, tuple)
-    return res
+    return _as_tensor_pair(res)
 
 
 def celu_(input: Tensor, alpha: float = 1.0) -> Tensor:
@@ -3850,9 +3929,19 @@ def one_hot(tensor: Tensor, num_classes: int = -1) -> Tensor:
     Returns:
         One-hot encoded tensor with last dimension of size `num_classes`.
     """
-    max_val = zero_torch.max(tensor).item()
-    max_int = int(max_val) if isinstance(max_val, (int, float)) else 0
-    n_cls = max_int + 1 if num_classes < 0 else num_classes
+    if num_classes < 0:
+        max_val = zero_torch.max(tensor).item()
+        max_int = int(max_val) if isinstance(max_val, (int, float)) else 0
+        n_cls = max_int + 1
+    else:
+        n_cls = int(num_classes)
+    if not _tracer.is_tracing:
+        from ml_switcheroo_compiler.ops.nn.activations import (
+            one_hot as _compiler_one_hot,
+        )
+
+        oh = _compiler_one_hot(_to_tensor(tensor), n_cls)
+        return _wrap(_to_tensor(oh, dtype=tensor.dtype))
     classes = zero_torch.arange(0, n_cls, dtype=tensor.dtype)
     return zero_torch.where(zero_torch.unsqueeze(tensor, -1) == classes, 1, 0)
 
@@ -4506,6 +4595,7 @@ __all__ = [
     "adaptive_max_pool3d_with_indices",
     "affine_grid",
     "alpha_dropout",
+    "apply_rotary_emb",
     "assert_int_or_pair",
     "avg_pool1d",
     "avg_pool2d",

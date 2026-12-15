@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Sequence
 
 import ml_switcheroo_compiler as ml_switcheroo
@@ -12,7 +13,7 @@ from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 
 import zero_torch as torch
 from zero_torch._types import DTypeLike, OpArg, Scalar, TensorLike
-from zero_torch.tensor import Tensor, _wrap
+from zero_torch.tensor import Tensor, _flatten_nested, _wrap
 
 
 class SparseProxyData(ProxyTensor):
@@ -76,10 +77,11 @@ def sparse_coo_tensor(
     resolved_size: tuple[int, ...]
     if size is None:
         if len(indices_t.shape) >= 2 and indices_t.shape[1] > 0:
-            max_idx = (torch.max(indices_t, axis=1) + 1).tolist()
-            assert isinstance(max_idx, list)
+            max_t = torch.max(indices_t, axis=1) + 1
             resolved_size = tuple(
-                int(x) for x in max_idx if isinstance(x, (int, float))
+                int(float(x))
+                for x in _flatten_nested(max_t.tolist())
+                if isinstance(x, (int, float))
             )
         else:
             resolved_size = ()
@@ -87,48 +89,48 @@ def sparse_coo_tensor(
         resolved_size = tuple(int(s) for s in size)
 
     if ml_switcheroo.core.config.eager_mode:
-        dense_lst = torch.zeros(resolved_size, dtype=values_t.dtype).tolist()
-        indices_lst = indices_t.tolist()
-        values_lst = values_t.tolist()
-
+        ndim_sp = len(resolved_size)
+        total_elems = 1
+        for dim_sz in resolved_size:
+            total_elems *= max(0, int(dim_sz))
+        flat_buf: list[Scalar] = [0.0] * max(1, total_elems)
+        nnz = int(values_t.numel())
         if (
-            isinstance(dense_lst, list)
-            and isinstance(indices_lst, list)
-            and isinstance(values_lst, list)
-            and len(indices_lst) > 0
-            and isinstance(indices_lst[0], list)
-            and len(indices_lst[0]) > 0
+            ndim_sp > 0
+            and total_elems > 0
+            and len(indices_t.shape) >= 2
+            and int(indices_t.shape[0]) >= ndim_sp
+            and int(indices_t.shape[1]) == nnz
+            and nnz > 0
         ):
-            if len(indices_lst) == 1:
-                for i_val, v_val in zip(indices_lst[0], values_lst):
-                    assert isinstance(i_val, int)
-                    dense_lst[i_val] = v_val
-            elif len(indices_lst) == 2 and isinstance(indices_lst[1], list):
-                for i_val, j_val, v_val in zip(
-                    indices_lst[0], indices_lst[1], values_lst
-                ):
-                    assert isinstance(i_val, int) and isinstance(j_val, int)
-                    row = dense_lst[i_val]
-                    assert isinstance(row, list)
-                    row[j_val] = v_val
-            else:
-                assert isinstance(indices_lst[1], list)
-                assert isinstance(indices_lst[2], list)
-                for i_val, j_val, k_val, v_val in zip(
-                    indices_lst[0],
-                    indices_lst[1],
-                    indices_lst[2],
-                    values_lst,
-                ):
-                    assert isinstance(i_val, int)
-                    assert isinstance(j_val, int)
-                    assert isinstance(k_val, int)
-                    plane = dense_lst[i_val]
-                    assert isinstance(plane, list)
-                    row = plane[j_val]
-                    assert isinstance(row, list)
-                    row[k_val] = v_val
-        res = torch.tensor(dense_lst, dtype=values_t.dtype, requires_grad=requires_grad)
+            strides_sp = [1] * ndim_sp
+            for m in range(ndim_sp - 2, -1, -1):
+                strides_sp[m] = strides_sp[m + 1] * int(resolved_size[m + 1])
+            coord_rows = [
+                [
+                    int(float(c))
+                    for c in _flatten_nested(indices_t[d].tolist())
+                    if isinstance(c, (int, float))
+                ]
+                for d in range(ndim_sp)
+            ]
+            val_flat = _flatten_nested(values_t.tolist())
+            for k in range(nnz):
+                flat_off = builtins.sum(
+                    coord_rows[d][k] * strides_sp[d] for d in range(ndim_sp)
+                )
+                flat_buf[flat_off] = val_flat[k]
+        base_dense = (
+            torch.reshape(
+                torch.tensor(flat_buf[:total_elems], dtype=values_t.dtype),
+                resolved_size,
+            )
+            if ndim_sp > 0 and total_elems > 0
+            else torch.zeros(resolved_size, dtype=values_t.dtype)
+        )
+        res = Tensor(
+            base_dense._tensor, dtype=values_t.dtype, requires_grad=requires_grad
+        )
         res._is_sparse = True
         res._sparse_indices = indices_t
         res._sparse_values = values_t
@@ -136,7 +138,6 @@ def sparse_coo_tensor(
         return res
 
     v_tensor = values_t._tensor
-    assert v_tensor is not None
     cfg = TensorConfig(
         shape=resolved_size,
         dtype=v_tensor.config.dtype,

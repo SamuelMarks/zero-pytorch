@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from ml_switcheroo_compiler.ops.base import get_op
 
 import zero_torch as torch
+from zero_torch._types import _require_not_none
 from zero_torch.tensor import Tensor, _wrap
 
 from .distribution import Distribution
@@ -49,13 +50,13 @@ class Categorical(Distribution):
             batch_shape = probs.shape[:-1]
             self._num_events: int = probs.shape[-1]
         else:
-            assert logits is not None
-            if len(logits.shape) < 1:
+            req_logits = _require_not_none(logits)
+            if len(req_logits.shape) < 1:
                 raise ValueError("`logits` parameter must be at least one-dimensional.")
-            self.logits = logits - torch.logsumexp(logits, dim=-1, keepdim=True)
+            self.logits = req_logits - torch.logsumexp(req_logits, dim=-1, keepdim=True)
             self.probs = torch.softmax(self.logits, dim=-1)
-            batch_shape = logits.shape[:-1]
-            self._num_events = logits.shape[-1]
+            batch_shape = req_logits.shape[:-1]
+            self._num_events = req_logits.shape[-1]
         super().__init__(batch_shape, validate_args=validate_args)
 
     def expand(

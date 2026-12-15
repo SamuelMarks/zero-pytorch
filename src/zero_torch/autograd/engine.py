@@ -9,6 +9,7 @@ from zero_torch._algebra.pipeline import (
     TENSOR_COTANGENT_MONOID,
     accumulate_nonnull_cotangent,
 )
+from zero_torch._types import _require_not_none
 from zero_torch.tensor import Tensor
 
 from .function import Function
@@ -122,9 +123,7 @@ def _backward(
             if id(node) not in node_grads:
                 continue
             grads = node_grads[id(node)]
-            folded_grad = TENSOR_COTANGENT_MONOID.mconcat(grads)
-            assert folded_grad is not None
-            g = folded_grad
+            g = _require_not_none(TENSOR_COTANGENT_MONOID.mconcat(grads))
 
             for out_t in node.output_tensors:
                 g = _run_tensor_hooks(out_t, g)

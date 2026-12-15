@@ -136,6 +136,7 @@ __all__ = [
     "ReplicationPad1d",
     "ReplicationPad2d",
     "ReplicationPad3d",
+    "RotaryPositionalEmbeddings",
     "Sequential",
     "SiLU",
     "Sigmoid",
@@ -166,6 +167,7 @@ __all__ = [
     "ZeroPad1d",
     "ZeroPad2d",
     "ZeroPad3d",
+    "apply_rotary_emb",
 ]
 from . import functional as F
 from .activation import (
@@ -330,10 +332,12 @@ from .shuffle import ChannelShuffle
 from .sparse import Embedding, EmbeddingBag
 from .transformer import (
     MultiheadAttention,
+    RotaryPositionalEmbeddings,
     Transformer,
     TransformerDecoder,
     TransformerDecoderLayer,
     TransformerEncoder,
     TransformerEncoderLayer,
+    apply_rotary_emb,
 )
 from .upsampling import Upsample, UpsamplingBilinear2d, UpsamplingNearest2d

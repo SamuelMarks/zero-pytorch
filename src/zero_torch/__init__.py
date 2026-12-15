@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import math
 import random
 from builtins import any as _builtin_any
@@ -16,6 +17,8 @@ import ml_switcheroo_compiler.ops.linalg.einsum_api as _linalg_einsum
 import ml_switcheroo_compiler.ops.reductions as _reductions
 import ml_switcheroo_compiler.ops.shape.indexing as _shape_indexing
 import ml_switcheroo_compiler.ops.shape.pad_and_tile as _shape_pad_and_tile
+from ml_switcheroo_compiler.core.config import EagerMode as _EagerMode
+from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.core.dtype import DType
 from ml_switcheroo_compiler.core.tensor import (
     Tensor as _SwitcherooTensor,
@@ -28,7 +31,22 @@ from ml_switcheroo_compiler.ops.dispatcher import dispatch_multi_op
 from ml_switcheroo_compiler.ops.shape.dynamic_slicing import (
     dynamic_slice as _dynamic_slice,
 )
+from ml_switcheroo_compiler.ops.shape.utils import (
+    _emit_shape_node as _emit_shape_node,
+)
 
+from zero_torch._tensor_views import (
+    SymbolicDim as _SymbolicDim,
+)
+from zero_torch._tensor_views import (
+    _broadcast_symbolic_shapes as _broadcast_symbolic_shapes,
+)
+from zero_torch._tensor_views import (
+    _resolve_reshape_dims as _resolve_reshape_dims,
+)
+from zero_torch._tensor_views import (
+    _to_compiler_shape as _to_compiler_shape,
+)
 from zero_torch._types import (
     DTypeLike,
     NestedSequence,
@@ -41,12 +59,14 @@ from zero_torch.tensor import (
 )
 from zero_torch.tensor import (
     _ArrayDataProtocol,
+    _ensure_compiler_mode,
     _to_tensor,
+    _traced_mode_if_active,
     _wrap,
     _wrap_list,
     _wrap_tuple,
 )
-from zero_torch.tracing import ProxyTensor
+from zero_torch.tracing import ProxyTensor, _tracer
 
 from . import distributed as distributed
 from . import distributions as distributions
@@ -275,10 +295,13 @@ def allclose(
     Returns:
         Boolean indicating whether the two tensors are element-wise equal within a tolerance.
     """
-    _ = (rtol, atol, equal_nan, args)
+    _ = args
     res = _ops.allclose(
         _to_tensor(input),
         _to_tensor(other),
+        rtol=rtol,
+        atol=atol,
+        equal_nan=equal_nan,
         **kwargs,
     )
     return bool(res)
@@ -346,7 +369,48 @@ def arange(
         else (_coerce_number(end) if end is not None else None)
     )
     step_val: float = _coerce_number(args[2]) if len(args) >= 3 else 1
-    res = _ops.arange(start_val, stop_val, step_val, dtype=_resolve_dtype(dtype))
+    eff_dt = _resolve_dtype(dtype)
+    if _tracer.is_tracing:
+        if stop_val is None:
+            r_start: int | float = 0
+            r_stop: int | float = start_val
+        else:
+            r_start = start_val
+            r_stop = stop_val
+        r_step: int | float = step_val if step_val != 0 else 1
+        use_int = eff_dt in (
+            DType.int8,
+            DType.int16,
+            DType.int32,
+            DType.int64,
+            DType.uint8,
+            DType.uint16,
+            DType.uint32,
+        ) or (
+            eff_dt is None
+            and isinstance(r_start, int)
+            and isinstance(r_stop, int)
+            and isinstance(r_step, int)
+        )
+        vals_list: list[int | float] = []
+        cur = float(r_start)
+        while (r_step > 0 and cur < float(r_stop)) or (
+            r_step < 0 and cur > float(r_stop)
+        ):
+            vals_list.append(int(cur) if use_int else float(cur))
+            cur += float(r_step)
+        return _wrap(
+            _emit_shape_node(
+                "Constant",
+                [],
+                {"value": vals_list},
+                (len(vals_list),),
+                eff_dt
+                if eff_dt is not None
+                else (DType.int64 if use_int else DType.float32),
+            )
+        )
+    res = _ops.arange(start_val, stop_val, step_val, dtype=eff_dt)
     return _wrap(res)
 
 
@@ -716,10 +780,40 @@ def concatenate(
     _ = out
     eff_dim = kwargs.get("axis", dim)
     seq = tensors if isinstance(tensors, (list, tuple)) else []
-    if _builtin_any(isinstance(t, Tensor) and t.requires_grad for t in seq):
+    if not _tracer.is_tracing and _builtin_any(
+        isinstance(t, Tensor) and t.requires_grad for t in seq
+    ):
         from .autograd.math_ops import ConcatenateBackward
 
         return ConcatenateBackward.apply(eff_dim, *seq)
+    if _tracer.is_tracing and seq:
+        wrapped_seq = [
+            t if isinstance(t, Tensor) else _wrap(_to_tensor(t)) for t in seq
+        ]
+        rank = len(wrapped_seq[0].shape)
+        axis_int = int(eff_dim) if isinstance(eff_dim, int) else 0
+        norm_axis = axis_int if axis_int >= 0 else rank + axis_int
+        out_dims: list[int] = []
+        for idx_d in _builtin_range(rank):
+            if idx_d == norm_axis:
+                acc_d: int = 0
+                for item_t in wrapped_seq:
+                    d_sz = item_t.shape[norm_axis]
+                    acc_d = (
+                        d_sz + acc_d if isinstance(d_sz, _SymbolicDim) else acc_d + d_sz
+                    )
+                out_dims.append(acc_d)
+            else:
+                out_dims.append(wrapped_seq[0].shape[idx_d])
+        return _wrap(
+            _emit_shape_node(
+                "Concat",
+                [item_t._tensor for item_t in wrapped_seq],
+                {"axis": norm_axis},
+                _to_compiler_shape(tuple(out_dims)),
+                wrapped_seq[0].dtype,
+            )
+        )
     tensors_t = [t._tensor if isinstance(t, Tensor) else t for t in seq]
     res = get_op("Concatenate")()(tensors_t, axis=eff_dim)
     return _wrap(res)
@@ -912,6 +1006,10 @@ def divide(
         Tensor: A new tensor with the divide operation applied.
     """
     _ = (rounding_mode, out)
+    if _tracer.is_tracing:
+        from .autograd.math_ops import _emit_traced_binary_onnx
+
+        return _emit_traced_binary_onnx("Div", _to_tensor(input), _to_tensor(other))
     res = _ops.divide(_to_tensor(input), _to_tensor(other))
     return _wrap(res)
 
@@ -1426,6 +1524,9 @@ def full_like(
         Tensor: A new tensor with the full_like operation applied.
     """
     _ = (memory_format, layout, device, pin_memory, requires_grad, kwargs)
+    if _tracer.is_tracing:
+        in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+        return in_t * 0.0 + _coerce_number(fill_value)
     res = _ops.full_like(
         _to_tensor(input),
         _coerce_number(fill_value),
@@ -1457,16 +1558,43 @@ def gather(
         Gathered tensor.
     """
     _ = (sparse_grad, out)
-    t = input._tensor if isinstance(input, Tensor) else input
+    if not _tracer.is_tracing:
+        _ensure_compiler_mode()
+    in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
     axis_arg = kwargs.pop("axis", None)
-    eff_dim = dim if dim is not None else axis_arg
-    if eff_dim is not None:
-        kwargs["dim"] = eff_dim
-    if index is not None:
-        kwargs["index"] = (
-            index._tensor if isinstance(index, Tensor) else _to_tensor(index)
+    raw_dim = dim if dim is not None else axis_arg
+    eff_dim = int(raw_dim) if isinstance(raw_dim, int) else 0
+    rank = len(in_t.shape)
+    norm_dim = eff_dim if eff_dim >= 0 else rank + eff_dim
+    if index is None:
+        return in_t
+    idx_t = index if isinstance(index, Tensor) else Tensor(index, dtype=DType.int64)
+    if not _tracer.is_tracing and in_t.requires_grad:
+        from .autograd.math_ops import GatherBackward
+
+        return GatherBackward.apply(in_t, norm_dim, idx_t)
+    work_in = in_t
+    if (
+        not _tracer.is_tracing
+        and rank > 0
+        and len(idx_t.shape) == rank
+        and _builtin_any(
+            k != norm_dim and idx_t.shape[k] < in_t.shape[k]
+            for k in _builtin_range(rank)
         )
-    return _wrap(get_op("Gather")()(t, **kwargs))
+    ):
+        slices = tuple(
+            builtins.slice(0, int(idx_t.shape[k]))
+            if k != norm_dim
+            else builtins.slice(None)
+            for k in _builtin_range(rank)
+        )
+        work_in = in_t[slices]
+    return _wrap(
+        _shape_indexing.gather(
+            _to_tensor(work_in), norm_dim, _to_tensor(idx_t, dtype=DType.int64)
+        )
+    )
 
 
 def gather_nd(*args: OpArg, **kwargs: OpArg) -> Tensor:
@@ -2108,7 +2236,8 @@ def matmul(
     """
     _ = out
     if (
-        not kwargs
+        not _tracer.is_tracing
+        and not kwargs
         and input is not None
         and other is not None
         and (
@@ -2119,7 +2248,23 @@ def matmul(
         from .autograd.math_ops import MatmulBackward
 
         return MatmulBackward.apply(input, other)
-    res = _ops.matmul(_to_tensor(input), _to_tensor(other))
+    a_t = _to_tensor(input)
+    b_t = _to_tensor(other)
+    if (
+        _tracer.is_tracing
+        and isinstance(a_t.data, ProxyTensor)
+        and isinstance(b_t.data, ProxyTensor)
+    ):
+        proxy_out = a_t.data @ b_t.data
+        return _wrap(
+            _SwitcherooTensor(
+                data=proxy_out,
+                config=_TensorConfig(
+                    shape=proxy_out.shape, dtype=a_t.dtype, device=a_t.device
+                ),
+            )
+        )
+    res = _ops.matmul(a_t, b_t)
     return _wrap(res)
 
 
@@ -2144,6 +2289,48 @@ def matrix_power(
     _ = out
     res = get_op("MatrixPower")()(_to_tensor(input), n, **kwargs)
     return _wrap(res)
+
+
+def _emit_traced_onnx_reduction(
+    onnx_op: str,
+    input: TensorLike,
+    eff_axis: int | Sequence[int] | None,
+    eff_keepdims: bool,
+) -> Tensor:
+    """Emits a canonical `ai.onnx` `Reduce*` node with `axes` and `keepdims` attributes during AoT tracing.
+
+    Args:
+        onnx_op: Canonical ONNX reduction mnemonic (`'ReduceMean'`, `'ReduceSum'`, `'ReduceMax'`, `'ReduceMin'`, `'ReduceProd'`).
+        input: Input tensor or scalar.
+        eff_axis: Reduction dimension(s) or `None` for full reduction.
+        eff_keepdims: Whether reduced dimensions are retained with size `1`.
+
+    Returns:
+        Traced reduced `Tensor`.
+    """
+    in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+    in_shape = in_t.shape
+    rank = len(in_shape)
+    if eff_axis is None:
+        norm_axes = list(_builtin_range(rank))
+    elif isinstance(eff_axis, int):
+        norm_axes = [eff_axis if eff_axis >= 0 else rank + eff_axis]
+    else:
+        norm_axes = [int(a) if int(a) >= 0 else rank + int(a) for a in eff_axis]
+    axes_set = set(norm_axes)
+    if eff_keepdims:
+        out_dims = [1 if i in axes_set else in_shape[i] for i in _builtin_range(rank)]
+    else:
+        out_dims = [in_shape[i] for i in _builtin_range(rank) if i not in axes_set]
+    return _wrap(
+        _emit_shape_node(
+            onnx_op,
+            [_to_tensor(in_t)],
+            {"axes": norm_axes, "keepdims": 1 if eff_keepdims else 0},
+            _to_compiler_shape(tuple(out_dims)),
+            in_t.dtype,
+        )
+    )
 
 
 def max(
@@ -2173,6 +2360,8 @@ def max(
     _ = (dtype, out)
     eff_axis = dim if dim is not None else axis
     eff_keepdims = keepdim or keepdims
+    if _tracer.is_tracing:
+        return _emit_traced_onnx_reduction("ReduceMax", input, eff_axis, eff_keepdims)
     if isinstance(input, Tensor) and input.requires_grad:
         from .autograd.math_ops import MaxBackward
 
@@ -2226,6 +2415,8 @@ def mean(
     _ = (dtype, out)
     eff_axis = dim if dim is not None else axis
     eff_keepdims = keepdim or keepdims
+    if _tracer.is_tracing:
+        return _emit_traced_onnx_reduction("ReduceMean", input, eff_axis, eff_keepdims)
     if isinstance(input, Tensor) and input.requires_grad:
         from .autograd.math_ops import MeanBackward
 
@@ -2285,6 +2476,8 @@ def min(
     _ = (dtype, out)
     eff_axis = dim if dim is not None else axis
     eff_keepdims = keepdim or keepdims
+    if _tracer.is_tracing:
+        return _emit_traced_onnx_reduction("ReduceMin", input, eff_axis, eff_keepdims)
     if isinstance(input, Tensor) and input.requires_grad:
         from .autograd.math_ops import MinBackward
 
@@ -2362,6 +2555,10 @@ def multiply(
         Tensor: A new tensor with the multiply operation applied.
     """
     _ = out
+    if _tracer.is_tracing:
+        from .autograd.math_ops import _emit_traced_binary_onnx
+
+        return _emit_traced_binary_onnx("Mul", _to_tensor(input), _to_tensor(other))
     res = _ops.multiply(_to_tensor(input), _to_tensor(other))
     return _wrap(res)
 
@@ -2377,6 +2574,10 @@ def negative(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
         Tensor: A new tensor with the negative operation applied.
     """
     _ = out
+    if _tracer.is_tracing:
+        from .autograd.math_ops import _emit_traced_unary_onnx
+
+        return _emit_traced_unary_onnx("Neg", _to_tensor(input))
     res = _ops.negative(_to_tensor(input))
     return _wrap(res)
 
@@ -2485,9 +2686,10 @@ def ones(
     Returns:
         Tensor: A new tensor with the ones operation applied.
     """
-    _ = (layout, device, pin_memory, kwargs)
-    res = _ops.ones(_resolve_shape(size), dtype=_resolve_dtype(dtype))
-    return _wrap(res)
+    _ = (layout, device, pin_memory)
+    out = _wrap(_ops.ones(_resolve_shape(size), dtype=_resolve_dtype(dtype)))
+    out.requires_grad = bool(kwargs.get("requires_grad", False))
+    return out
 
 
 def ones_like(
@@ -2517,6 +2719,9 @@ def ones_like(
         Tensor: A new tensor with the ones_like operation applied.
     """
     _ = (memory_format, layout, device, pin_memory, requires_grad, kwargs)
+    if _tracer.is_tracing:
+        in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+        return in_t * 0.0 + 1.0
     res = _ops.ones_like(_to_tensor(input), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
@@ -2561,7 +2766,8 @@ def permute(
         Tensor: A new tensor with the permute operation applied.
     """
     if (
-        dims is not None
+        not _tracer.is_tracing
+        and dims is not None
         and not kwargs
         and isinstance(input, Tensor)
         and input.requires_grad
@@ -2569,6 +2775,29 @@ def permute(
         from .autograd.math_ops import PermuteBackward
 
         return PermuteBackward.apply(input, dims)
+    if _tracer.is_tracing:
+        in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+        in_shape = in_t.shape
+        rank = len(in_shape)
+        raw_perm = dims if dims is not None else kwargs.get("axes", kwargs.get("perm"))
+        if isinstance(raw_perm, (list, tuple)):
+            perm_list = [
+                int(d) if int(d) >= 0 else rank + int(d)
+                for d in raw_perm
+                if isinstance(d, int)
+            ]
+        else:
+            perm_list = list(_builtin_range(rank - 1, -1, -1))
+        out_shape = tuple(in_shape[p] for p in perm_list)
+        return _wrap(
+            _emit_shape_node(
+                "Transpose",
+                [_to_tensor(in_t)],
+                {"perm": perm_list},
+                _to_compiler_shape(out_shape),
+                in_t.dtype,
+            )
+        )
     t = input._tensor if isinstance(input, Tensor) else input
     if dims is not None:
         res = get_op("Transpose")()(t, dims, **kwargs)
@@ -2620,6 +2849,10 @@ def power(input: TensorLike, other: TensorLike, *, out: Tensor | None = None) ->
         Tensor: A new tensor with the power operation applied.
     """
     _ = out
+    if _tracer.is_tracing:
+        from .autograd.math_ops import _emit_traced_binary_onnx
+
+        return _emit_traced_binary_onnx("Pow", _to_tensor(input), _to_tensor(other))
     res = _ops.power(_to_tensor(input), _to_tensor(other))
     return _wrap(res)
 
@@ -2651,6 +2884,8 @@ def prod(
     _ = (dtype, out)
     eff_axis = dim if dim is not None else axis
     eff_keepdims = keepdim or keepdims
+    if _tracer.is_tracing:
+        return _emit_traced_onnx_reduction("ReduceProd", input, eff_axis, eff_keepdims)
     res = _reductions.prod(_to_tensor(input), axis=eff_axis, keepdims=eff_keepdims)
     return _wrap(res)
 
@@ -2772,17 +3007,41 @@ def reshape(
     Returns:
         Reshaped tensor.
     """
+    raw_target = shape if shape is not None else kwargs.get("newshape")
+    in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+    resolved_shape: tuple[int, ...]
+    if isinstance(raw_target, int):
+        resolved_shape = _resolve_reshape_dims(in_t.shape, (raw_target,))
+    elif isinstance(raw_target, (tuple, list)):
+        dim_list = [
+            int(s) if not isinstance(s, _SymbolicDim) else s
+            for s in raw_target
+            if isinstance(s, int)
+        ]
+        resolved_shape = _resolve_reshape_dims(in_t.shape, (dim_list,))
+    else:
+        resolved_shape = in_t.shape
+    comp_shape = _to_compiler_shape(resolved_shape)
+    if _tracer.is_tracing:
+        t_traced = _to_tensor(in_t)
+        shape_attr = [
+            int(d) if isinstance(d, int) and not isinstance(d, bool) else -1
+            for d in comp_shape
+        ]
+        return _wrap(
+            _emit_shape_node(
+                "Reshape",
+                [t_traced],
+                {"shape": shape_attr},
+                comp_shape,
+                t_traced.dtype,
+            )
+        )
     if isinstance(input, Tensor) and input.requires_grad:
         from .autograd.math_ops import ReshapeBackward
 
-        target_shape = (
-            shape if shape is not None else kwargs.get("newshape", input.shape)
-        )
-        return ReshapeBackward.apply(input, target_shape)
-    t = input._tensor if isinstance(input, Tensor) else input
-    if shape is not None:
-        kwargs["newshape"] = shape
-    res = get_op("Reshape")()(t, **kwargs)
+        return ReshapeBackward.apply(input, resolved_shape)
+    res = get_op("Reshape")()(in_t._tensor, newshape=comp_shape)
     return _wrap(res)
 
 
@@ -2859,6 +3118,12 @@ def rsqrt(input: TensorLike, *, out: Tensor | None = None) -> Tensor:
         Tensor: A new tensor with the rsqrt operation applied.
     """
     _ = out
+    if _tracer.is_tracing:
+        return 1.0 / sqrt(input)
+    if not _tracer.is_tracing and isinstance(input, Tensor) and input.requires_grad:
+        from .autograd.math_ops import RsqrtBackward
+
+        return RsqrtBackward.apply(input)
     res = _ops.rsqrt(_to_tensor(input))
     return _wrap(res)
 
@@ -3011,13 +3276,49 @@ def slogdet(
     return tensor(1.0), tensor(0.0)
 
 
+def _compute_pytorch_split_bounds(
+    dim_size: int,
+    split_size_or_sections: OpArg,
+) -> list[int]:
+    """Converts PyTorch `split_size_or_sections` into cumulative boundary indices for `ops.split`.
+
+    Args:
+        dim_size: Concrete or symbolic size of the split axis.
+        split_size_or_sections: Integer chunk size or sequence of explicit chunk sizes.
+
+    Returns:
+        List of cumulative split boundary indices.
+    """
+    if isinstance(split_size_or_sections, (tuple, list)):
+        sec_ints = [int(s) for s in split_size_or_sections if isinstance(s, int)]
+        if len(sec_ints) <= 1:
+            return []
+        bounds: list[int] = []
+        acc = 0
+        for sz in sec_ints[:-1]:
+            acc += sz
+            bounds.append(acc)
+        return bounds
+    step = (
+        int(split_size_or_sections)
+        if isinstance(split_size_or_sections, int) and split_size_or_sections > 0
+        else 1
+    )
+    if isinstance(dim_size, _SymbolicDim):
+        return []
+    raw_dim = int(dim_size)
+    if raw_dim <= step:
+        return []
+    return list(_builtin_range(step, raw_dim, step))
+
+
 def split(
     tensor: OpArg = None,
     split_size_or_sections: OpArg = None,
     dim: int = 0,
     **kwargs: OpArg,
 ) -> tuple[Tensor, ...]:
-    """Applies the split operation.
+    """Splits the tensor into chunks along `dim`.
 
     Args:
         tensor: Tensor to split.
@@ -3028,19 +3329,22 @@ def split(
     Returns:
         Tuple of split tensors.
     """
-    eff_dim = kwargs.pop("axis", dim)
-    if (
-        not kwargs
-        and isinstance(tensor, Tensor)
-        and tensor.requires_grad
-        and isinstance(eff_dim, int)
-    ):
+    _ensure_compiler_mode()
+    raw_axis = kwargs.pop("axis", dim)
+    eff_dim = int(raw_axis) if isinstance(raw_axis, int) else 0
+    in_t = tensor if isinstance(tensor, Tensor) else _wrap(_to_tensor(tensor))
+    rank = len(in_t.shape)
+    if rank == 0:
+        return (in_t,)
+    norm_dim = eff_dim if eff_dim >= 0 else rank + eff_dim
+    bounds = _compute_pytorch_split_bounds(in_t.shape[norm_dim], split_size_or_sections)
+    if not _tracer.is_tracing and not kwargs and in_t.requires_grad:
         from .autograd.math_ops import SplitBackward
 
-        return SplitBackward.apply(tensor, split_size_or_sections, eff_dim)
-    t = tensor._tensor if isinstance(tensor, Tensor) else tensor
-    kwargs["axis"] = eff_dim
-    res = dispatch_multi_op("Split", t, split_size_or_sections, **kwargs)
+        return SplitBackward.apply(in_t, bounds, norm_dim)
+    if not bounds:
+        return (in_t,)
+    res = _ops.split(in_t._tensor, bounds, axis=norm_dim)
     return _wrap_tuple(res)
 
 
@@ -3094,6 +3398,30 @@ def squeeze(
         Squeezed tensor.
     """
     eff_dim = dim if dim is not None else kwargs.get("axis")
+    if _tracer.is_tracing:
+        in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+        in_shape = in_t.shape
+        rank = len(in_shape)
+        if eff_dim is None:
+            sq_shape = tuple(
+                d
+                for d in in_shape
+                if not (not isinstance(d, _SymbolicDim) and int(d) == 1)
+            )
+        elif isinstance(eff_dim, int):
+            nd = eff_dim if eff_dim >= 0 else rank + eff_dim
+            sq_shape = tuple(
+                in_shape[i]
+                for i in _builtin_range(rank)
+                if not (
+                    i == nd
+                    and not isinstance(in_shape[i], _SymbolicDim)
+                    and int(in_shape[i]) == 1
+                )
+            )
+        else:
+            sq_shape = in_shape
+        return reshape(in_t, sq_shape)
     if isinstance(input, Tensor) and input.requires_grad:
         from .autograd.math_ops import SqueezeBackward
 
@@ -3124,6 +3452,15 @@ def stack(
     _ = out
     seq = tensors if isinstance(tensors, (list, tuple)) else []
     axis = kwargs.pop("axis", dim)
+    if _tracer.is_tracing and seq:
+        ax_int = int(axis) if isinstance(axis, int) else 0
+        expanded = [
+            unsqueeze(
+                item if isinstance(item, Tensor) else _wrap(_to_tensor(item)), ax_int
+            )
+            for item in seq
+        ]
+        return concatenate(expanded, dim=ax_int)
     if _builtin_any(isinstance(t, Tensor) and t.requires_grad for t in seq):
         from .autograd.math_ops import StackBackward
 
@@ -3201,6 +3538,10 @@ def subtract(
         Tensor: A new tensor with the subtract operation applied.
     """
     _ = (alpha, out)
+    if _tracer.is_tracing:
+        from .autograd.math_ops import _emit_traced_binary_onnx
+
+        return _emit_traced_binary_onnx("Sub", _to_tensor(input), _to_tensor(other))
     res = _ops.subtract(_to_tensor(input), _to_tensor(other))
     return _wrap(res)
 
@@ -3232,6 +3573,8 @@ def sum(
     _ = (dtype, out)
     eff_axis = dim if dim is not None else axis
     eff_keepdims = keepdim or keepdims
+    if _tracer.is_tracing:
+        return _emit_traced_onnx_reduction("ReduceSum", input, eff_axis, eff_keepdims)
     if isinstance(input, Tensor) and input.requires_grad:
         from .autograd.math_ops import SumBackward
 
@@ -3282,6 +3625,8 @@ def swapaxes(
     Returns:
         Tensor: A new tensor with the swapaxes operation applied.
     """
+    if not kwargs and isinstance(input, Tensor):
+        return transpose(input, axis0, axis1)
     res = _ops.swapaxes(_to_tensor(input), axis0, axis1, **kwargs)
     return _wrap(res)
 
@@ -3410,7 +3755,8 @@ def transpose(
         Transposed tensor.
     """
     if (
-        not kwargs
+        not _tracer.is_tracing
+        and not kwargs
         and isinstance(input, Tensor)
         and input.requires_grad
         and isinstance(dim0, int)
@@ -3419,6 +3765,31 @@ def transpose(
         from .autograd.math_ops import TransposeBackward
 
         return TransposeBackward.apply(input, dim0, dim1)
+    if _tracer.is_tracing:
+        in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+        in_shape = in_t.shape
+        rank = len(in_shape)
+        if isinstance(dim0, int) and isinstance(dim1, int) and rank >= 2:
+            d0 = dim0 if dim0 >= 0 else rank + dim0
+            d1 = dim1 if dim1 >= 0 else rank + dim1
+            perm_axes = list(_builtin_range(rank))
+            perm_axes[d0], perm_axes[d1] = perm_axes[d1], perm_axes[d0]
+        else:
+            raw_axes = kwargs.get("axes", kwargs.get("perm"))
+            if isinstance(raw_axes, (list, tuple)):
+                perm_axes = [int(a) for a in raw_axes if isinstance(a, int)]
+            else:
+                perm_axes = list(_builtin_range(rank - 1, -1, -1))
+        out_shape = tuple(in_shape[p] for p in perm_axes)
+        return _wrap(
+            _emit_shape_node(
+                "Transpose",
+                [_to_tensor(in_t)],
+                {"perm": perm_axes},
+                _to_compiler_shape(out_shape),
+                in_t.dtype,
+            )
+        )
     t = input._tensor if isinstance(input, Tensor) else input
     shape_len = len(t.shape) if isinstance(t, (_SwitcherooTensor, ProxyTensor)) else 2
     rank = _builtin_max(shape_len, 2)
@@ -3508,13 +3879,13 @@ def unsqueeze(
         Unsqueezed tensor.
     """
     _ = kwargs
-    assert isinstance(input, Tensor)
+    in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
     eff_dim = int(dim)
-    shape_list = list(input.shape)
+    shape_list = list(in_t.shape)
     if eff_dim < 0:
         eff_dim += len(shape_list) + 1
     shape_list.insert(eff_dim, 1)
-    return reshape(input, tuple(shape_list))
+    return reshape(in_t, tuple(shape_list))
 
 
 def unstack(*args: OpArg, **kwargs: OpArg) -> list[Tensor]:
@@ -3622,7 +3993,8 @@ def where(
     """
     _ = out
     if (
-        not kwargs
+        not _tracer.is_tracing
+        and not kwargs
         and condition is not None
         and input is not None
         and other is not None
@@ -3639,11 +4011,14 @@ def where(
             other if isinstance(other, (Tensor, int, float, bool)) else Tensor(other),
         )
     _ = kwargs
-    res = _shape_indexing.where(
-        _to_tensor(condition),
-        _to_tensor(input),
-        _to_tensor(other),
-    )
+    c_t = _to_tensor(condition)
+    x_t = _to_tensor(input)
+    y_t = _to_tensor(other)
+    if _tracer.is_tracing:
+        out_sh = _broadcast_symbolic_shapes(c_t.shape, x_t.shape, y_t.shape)
+        out_dt = x_t.dtype if isinstance(input, Tensor) else y_t.dtype
+        return _wrap(_emit_shape_node("Where", [c_t, x_t, y_t], {}, out_sh, out_dt))
+    res = _shape_indexing.where(c_t, x_t, y_t)
     return _wrap(res)
 
 
@@ -3668,9 +4043,10 @@ def zeros(
     Returns:
         Tensor: A new tensor with the zeros operation applied.
     """
-    _ = (layout, device, pin_memory, kwargs)
-    res = _ops.zeros(_resolve_shape(size), dtype=_resolve_dtype(dtype))
-    return _wrap(res)
+    _ = (layout, device, pin_memory)
+    out = _wrap(_ops.zeros(_resolve_shape(size), dtype=_resolve_dtype(dtype)))
+    out.requires_grad = bool(kwargs.get("requires_grad", False))
+    return out
 
 
 def zeros_like(
@@ -3700,6 +4076,9 @@ def zeros_like(
         Tensor: A new tensor with the zeros_like operation applied.
     """
     _ = (memory_format, layout, device, pin_memory, requires_grad, kwargs)
+    if _tracer.is_tracing:
+        in_t = input if isinstance(input, Tensor) else _wrap(_to_tensor(input))
+        return in_t * 0.0
     res = _ops.zeros_like(_to_tensor(input), dtype=_resolve_dtype(dtype))
     return _wrap(res)
 
@@ -3790,6 +4169,10 @@ def true_divide(
         Tensor: A new tensor with the true_divide operation applied.
     """
     _ = out
+    if _tracer.is_tracing:
+        from .autograd.math_ops import _emit_traced_binary_onnx
+
+        return _emit_traced_binary_onnx("Div", _to_tensor(input), _to_tensor(other))
     res = _ops.divide(_to_tensor(input), _to_tensor(other))
     return _wrap(res)
 
@@ -3904,7 +4287,7 @@ _RANDOM_SEED: int | None = None
 
 
 def manual_seed(seed: int) -> int:
-    """Sets the seed for generating random numbers.
+    """Sets the seed for generating random numbers across `zero_torch` and `ml_switcheroo_compiler`.
 
     Args:
         seed: The desired seed integer.
@@ -3913,7 +4296,10 @@ def manual_seed(seed: int) -> int:
         The applied seed integer.
     """
     global _RANDOM_SEED
+    _ensure_compiler_mode()
     _RANDOM_SEED = seed
+    _compiler_config.seed = seed
+    _creation.manual_seed(seed)
     random.seed(seed)
     return seed
 
@@ -3939,8 +4325,11 @@ def rand(
     Returns:
         Uniform random tensor.
     """
-    _ = (layout, device, pin_memory, kwargs)
-    return _wrap(_creation.rand(*_resolve_shape(size), dtype=_resolve_dtype(dtype)))
+    _ = (layout, device, pin_memory)
+    _ensure_compiler_mode()
+    out = _wrap(_creation.rand(*_resolve_shape(size), dtype=_resolve_dtype(dtype)))
+    out.requires_grad = bool(kwargs.get("requires_grad", False))
+    return out
 
 
 def randn(
@@ -3964,8 +4353,11 @@ def randn(
     Returns:
         Standard normal random tensor.
     """
-    _ = (layout, device, pin_memory, kwargs)
-    return _wrap(_creation.randn(*_resolve_shape(size), dtype=_resolve_dtype(dtype)))
+    _ = (layout, device, pin_memory)
+    _ensure_compiler_mode()
+    out = _wrap(_creation.randn(*_resolve_shape(size), dtype=_resolve_dtype(dtype)))
+    out.requires_grad = bool(kwargs.get("requires_grad", False))
+    return out
 
 
 def randint(
@@ -4015,6 +4407,7 @@ def randint(
         else:
             resolved_high = low
             resolved_low = 0
+    _ensure_compiler_mode()
     return _wrap(
         _creation.randint(
             resolved_low,

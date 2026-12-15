@@ -14,6 +14,7 @@ from zero_torch.tensor import Tensor, _to_tensor, _wrap
 
 from .functional_norm import (
     _norm_shape_tuple,
+    _record_or_apply_buffer_update,
     batch_norm,
     instance_norm,
     layer_norm,
@@ -86,7 +87,9 @@ class _BatchNormBase(Module):
             and self.track_running_stats
             and self.num_batches_tracked is not None
         ):
-            self.num_batches_tracked.copy_(self.num_batches_tracked + 1)
+            _record_or_apply_buffer_update(
+                self.num_batches_tracked, self.num_batches_tracked + 1
+            )
         mom = 0.1 if self.momentum is None else self.momentum
         bn_training = self.training or not self.track_running_stats
         return batch_norm(

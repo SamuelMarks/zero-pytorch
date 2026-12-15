@@ -6,7 +6,7 @@ import math
 
 import zero_torch
 import zero_torch.nn.functional as F
-from zero_torch._types import DeviceLike, DTypeLike, OpArg
+from zero_torch._types import DeviceLike, DTypeLike, OpArg, _require_not_none
 from zero_torch.nn.init import _calculate_fan_in_and_fan_out, kaiming_uniform_, uniform_
 from zero_torch.tensor import Tensor
 
@@ -56,10 +56,10 @@ class Linear(Module):
 
     def reset_parameters(self) -> None:
         """Resets weight and bias using Kaiming uniform initialization."""
-        assert self.weight is not None
-        kaiming_uniform_(self.weight, a=math.sqrt(5))
+        w = _require_not_none(self.weight)
+        kaiming_uniform_(w, a=math.sqrt(5))
         if self.bias is not None:
-            fan_in, _ = _calculate_fan_in_and_fan_out(self.weight)
+            fan_in, _ = _calculate_fan_in_and_fan_out(w)
             bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.0
             uniform_(self.bias, -bound, bound)
 
@@ -72,8 +72,7 @@ class Linear(Module):
         Returns:
             Output tensor of shape `(*, out_features)`.
         """
-        assert self.weight is not None
-        return F.linear(input, self.weight, self.bias)
+        return F.linear(input, _require_not_none(self.weight), self.bias)
 
 
 class Bilinear(Module):
@@ -118,9 +117,9 @@ class Bilinear(Module):
 
     def reset_parameters(self) -> None:
         """Resets weight and bias using uniform bounds `[-1/sqrt(in1), 1/sqrt(in1)]`."""
-        assert self.weight is not None
+        w = _require_not_none(self.weight)
         bound = 1.0 / math.sqrt(self.in1_features) if self.in1_features > 0 else 0.0
-        uniform_(self.weight, -bound, bound)
+        uniform_(w, -bound, bound)
         if self.bias is not None:
             uniform_(self.bias, -bound, bound)
 
@@ -134,5 +133,4 @@ class Bilinear(Module):
         Returns:
             Output tensor of shape `(*, out_features)`.
         """
-        assert self.weight is not None
-        return F.bilinear(input1, input2, self.weight, self.bias)
+        return F.bilinear(input1, input2, _require_not_none(self.weight), self.bias)

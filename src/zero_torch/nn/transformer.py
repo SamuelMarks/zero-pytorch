@@ -9,12 +9,14 @@ from collections.abc import Callable
 from ml_switcheroo_compiler.core.dtype import DType
 
 import zero_torch
-from zero_torch._types import DeviceLike, DTypeLike
+from zero_torch._types import DeviceLike, DTypeLike, _require_not_none
 from zero_torch.nn.init import uniform_, xavier_uniform_
 from zero_torch.tensor import Tensor
+from zero_torch.tracing import _tracer
 
 from .activation import GELU
 from .dropout import Dropout
+from .functional_norm import apply_rotary_emb as apply_rotary_emb
 from .linear import Linear
 from .module import Module, ModuleList, Parameter
 from .norm import LayerNorm
@@ -175,18 +177,18 @@ class MultiheadAttention(Module):
         src_len = k_in.shape[0]
 
         if self._qkv_same_embed_dim:
-            assert self.in_proj_weight is not None
-            qkv = zero_torch.matmul(query, self.in_proj_weight.transpose(0, 1))
+            in_w = _require_not_none(self.in_proj_weight)
+            qkv = zero_torch.matmul(query, in_w.transpose(0, 1))
             if self.in_proj_bias is not None:
                 qkv = qkv + self.in_proj_bias
             q, k, v = qkv.chunk(3, dim=-1)
         else:
-            assert self.q_proj_weight is not None
-            assert self.k_proj_weight is not None
-            assert self.v_proj_weight is not None
-            q = zero_torch.matmul(query, self.q_proj_weight.transpose(0, 1))
-            k = zero_torch.matmul(k_in, self.k_proj_weight.transpose(0, 1))
-            v = zero_torch.matmul(v_in, self.v_proj_weight.transpose(0, 1))
+            q_w = _require_not_none(self.q_proj_weight)
+            k_w = _require_not_none(self.k_proj_weight)
+            v_w = _require_not_none(self.v_proj_weight)
+            q = zero_torch.matmul(query, q_w.transpose(0, 1))
+            k = zero_torch.matmul(k_in, k_w.transpose(0, 1))
+            v = zero_torch.matmul(v_in, v_w.transpose(0, 1))
             if self.in_proj_bias is not None:
                 b_q, b_k, b_v = self.in_proj_bias.chunk(3, dim=-1)
                 q = q + b_q
@@ -215,14 +217,31 @@ class MultiheadAttention(Module):
         )
 
         if is_causal:
-            causal_rows = [
-                [0.0 if j <= i else -1e9 for j in range(src_len)]
-                for i in range(tgt_len)
-            ]
-            causal_mask = zero_torch.tensor(
-                causal_rows, dtype=attn_output_weights.dtype
-            )
-            attn_output_weights = attn_output_weights + causal_mask
+            t_sz = int(tgt_len)
+            s_sz = int(src_len)
+            if _tracer.is_tracing:
+                causal_flat = [
+                    -1e9 if c_i > r_i else 0.0
+                    for r_i in range(t_sz)
+                    for c_i in range(s_sz)
+                ]
+                causal_bias = zero_torch.reshape(
+                    Tensor(causal_flat, dtype=attn_output_weights.dtype),
+                    (1, t_sz, s_sz),
+                )
+                attn_output_weights = attn_output_weights + causal_bias
+            else:
+                row_idx = zero_torch.unsqueeze(
+                    zero_torch.arange(0, t_sz, dtype=DType.int64), 1
+                )
+                col_idx = zero_torch.unsqueeze(
+                    zero_torch.arange(0, s_sz, dtype=DType.int64), 0
+                )
+                attn_output_weights = zero_torch.where(
+                    zero_torch.unsqueeze(col_idx > row_idx, 0),
+                    zero_torch.full_like(attn_output_weights, -1e9),
+                    attn_output_weights,
+                )
 
         if attn_mask is not None:
             eff_attn_mask = attn_mask
@@ -931,4 +950,71 @@ class Transformer(Module):
             memory_key_padding_mask=memory_key_padding_mask,
             tgt_is_causal=tgt_is_causal,
             memory_is_causal=memory_is_causal,
+        )
+
+
+class RotaryPositionalEmbeddings(Module):
+    """Rotary Positional Embeddings (`RoPE`) module for Gemma 4, Qwen 3, and Llama-family Transformers."""
+
+    def __init__(
+        self,
+        dim: int,
+        max_seq_len: int = 2048,
+        base: float = 10000.0,
+        interleaved: bool = False,
+    ) -> None:
+        """Initializes `RotaryPositionalEmbeddings` with precomputed cosine and sine frequency buffers.
+
+        Args:
+            dim: Per-head rotary embedding dimension (must be positive and even).
+            max_seq_len: Maximum sequence length cached in `cos_cached` and `sin_cached`.
+            base: Geometric frequency base (`theta`, e.g. `10000.0` or `1000000.0`).
+            interleaved: Whether to rotate adjacent even/odd feature pairs instead of split halves.
+        """
+        super().__init__()
+        if dim <= 0 or dim % 2 != 0:
+            raise ValueError(f"RoPE dim must be positive and even, got {dim}")
+        self.dim: int = dim
+        self.max_seq_len: int = max_seq_len
+        self.base: float = float(base)
+        self.interleaved: bool = interleaved
+
+        exponents = zero_torch.arange(0, dim, 2, dtype=DType.float32) / float(dim)
+        inv_freq = 1.0 / zero_torch.power(self.base, exponents)
+        positions = zero_torch.arange(0, max_seq_len, dtype=DType.float32)
+        freqs = zero_torch.unsqueeze(positions, 1) * zero_torch.unsqueeze(inv_freq, 0)
+        self.cos_cached: Tensor = zero_torch.cos(freqs)
+        self.sin_cached: Tensor = zero_torch.sin(freqs)
+        self.register_buffer("cos_cached", self.cos_cached)
+        self.register_buffer("sin_cached", self.sin_cached)
+
+    def forward(self, x: Tensor, input_pos: Tensor | None = None) -> Tensor:
+        """Applies rotary positional embeddings to `x`.
+
+        Args:
+            x: Query or key tensor of shape `(B, H, T, D)`, `(B, T, H, D)`, `(B, T, D)`, or `(T, D)`.
+            input_pos: Optional integer position index tensor of shape `(T,)` or `(B, T)`.
+
+        Returns:
+            Rotary-embedded tensor matching `x.shape`.
+        """
+        if input_pos is not None:
+            cos_sel = self.cos_cached[input_pos]
+            sin_sel = self.sin_cached[input_pos]
+            if len(x.shape) == 4 and len(cos_sel.shape) == 3:
+                cos_sel = zero_torch.unsqueeze(cos_sel, 1)
+                sin_sel = zero_torch.unsqueeze(sin_sel, 1)
+            return apply_rotary_emb(x, cos_sel, sin_sel, interleaved=self.interleaved)
+
+        if len(x.shape) == 4:
+            seq_len = int(x.shape[2])
+        elif len(x.shape) == 3:
+            seq_len = int(x.shape[1])
+        else:
+            seq_len = int(x.shape[0])
+        return apply_rotary_emb(
+            x,
+            self.cos_cached[:seq_len],
+            self.sin_cached[:seq_len],
+            interleaved=self.interleaved,
         )

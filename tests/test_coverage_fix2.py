@@ -491,7 +491,7 @@ def test_tensor_methods_and_edge_cases() -> None:
         )
         t_list_data = Tensor(st_list_data)
         assert t_list_data[0].item() == 10.0
-        assert t_list_data[(0,)] is t_list_data
+        assert t_list_data[(0,)].item() == 10.0
 
         t_np = torch.tensor([1.0, 2.0])
         assert t_np.data is not None

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from zero_torch._types import OpArg, Scalar, SliceIndexType, TensorLike
 
 if TYPE_CHECKING:
+    from types import EllipsisType
     from typing import ParamSpec, Protocol, TypeVar
 
     from zero_torch.tensor import Tensor
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
         output_nr: int
         output_tensors: list[Tensor]
 
-        def __init__(self, ctx: Context, args: Sequence[TensorLike]) -> None:
+        def __init__(self, ctx: Context, args: Sequence[TensorLike | None]) -> None:
             """Initializes the function node instance.
 
             Args:
@@ -58,9 +59,9 @@ class Context:
         self.saved_tensors: tuple[TensorLike | None, ...] = ()
         self.saved_scalars: dict[str, Scalar] = {}
         self.saved_shapes: dict[str, tuple[int, ...]] = {}
-        self._slice_index: OpArg | tuple[int | SliceIndexType | Tensor | None, ...] = (
-            None
-        )
+        self._slice_index: (
+            OpArg | tuple[int | SliceIndexType | EllipsisType | Tensor | None, ...]
+        ) = None
         self.output_nr: int = 0
 
     def save_for_backward(self, *tensors: TensorLike | None) -> None:
@@ -93,16 +94,20 @@ class Function:
         ctx = Context()
 
         from zero_torch.tensor import Tensor
+        from zero_torch.tracing import _tracer
 
         from .grad_mode import is_grad_enabled
 
-        raw_args: tuple[TensorLike, ...] = tuple(
+        raw_args: tuple[TensorLike | None, ...] = tuple(
             a
-            for a in args
             if isinstance(a, (Tensor, int, float, bool, complex, list, tuple))
+            else None
+            for a in args
         )
-        needs_grad = is_grad_enabled() and any(
-            isinstance(arg, Tensor) and arg.requires_grad for arg in raw_args
+        needs_grad = (
+            not _tracer.is_tracing
+            and is_grad_enabled()
+            and any(isinstance(arg, Tensor) and arg.requires_grad for arg in raw_args)
         )
 
         result = cls.forward(ctx, *args, **kwargs)
@@ -133,7 +138,7 @@ class Function:
         """
         return self
 
-    def __init__(self, ctx: Context, args: Sequence[TensorLike]) -> None:
+    def __init__(self, ctx: Context, args: Sequence[TensorLike | None]) -> None:
         """Initializes the function node instance.
 
         Args:
