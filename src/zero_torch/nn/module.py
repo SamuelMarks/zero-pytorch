@@ -176,6 +176,18 @@ class _BytecodeOp:
     argval: str | int | None
 
 
+def _is_relevant_instruction(ins: dis.Instruction) -> bool:
+    """Checks whether `ins` is a non-padding semantic bytecode instruction.
+
+    Args:
+        ins: Disassembled Python bytecode instruction.
+
+    Returns:
+        `True` when `ins.opname` is not in `_IGNORED_BYTECODE_OPS`.
+    """
+    return ins.opname not in _IGNORED_BYTECODE_OPS
+
+
 def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
     """Extracts non-cache bytecode instructions from `code`.
 
@@ -186,17 +198,16 @@ def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
         Ordered list of filtered `_BytecodeOp` records.
     """
     out: list[_BytecodeOp] = []
-    for ins in dis.get_instructions(code):
-        if ins.opname not in _IGNORED_BYTECODE_OPS:
-            raw_arg = ins.argval
-            clean_arg: str | int | None = (
-                raw_arg
-                if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)
-                else None
-            )
-            out.append(
-                _BytecodeOp(opname=ins.opname, offset=ins.offset, argval=clean_arg)
-            )
+    for ins in filter(_is_relevant_instruction, dis.get_instructions(code)):
+        raw_arg = ins.argval
+        clean_arg: str | int | None = (
+            raw_arg
+            if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)
+            else None
+        )
+        out.append(
+            _BytecodeOp(opname=ins.opname, offset=ins.offset, argval=clean_arg)
+        )
     return out
 
 
@@ -388,77 +399,72 @@ def _reconcile_init_args_and_ties(frame: _ModuleInitFrame) -> None:
         i0 = instrs[idx]
         if i0.opname not in ("LOAD_FAST", "LOAD_FAST_CHECK") or i0.argval != self_var:
             continue
-        if idx + 5 < total:
-            i1, i2, i3, i4, i5 = (
-                instrs[idx + 1],
-                instrs[idx + 2],
-                instrs[idx + 3],
-                instrs[idx + 4],
-                instrs[idx + 5],
+        if (
+            idx + 5 < total
+            and instrs[idx + 1].opname == "LOAD_ATTR"
+            and instrs[idx + 2].opname == "LOAD_ATTR"
+            and instrs[idx + 3].opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+            and instrs[idx + 3].argval == self_var
+            and instrs[idx + 4].opname == "LOAD_ATTR"
+            and instrs[idx + 5].opname == "STORE_ATTR"
+        ):
+            src_mod = owner._modules.get(str(instrs[idx + 1].argval))
+            dst_mod = owner._modules.get(str(instrs[idx + 4].argval))
+            if src_mod is not None and dst_mod is not None:
+                _copy_member_between(
+                    src_mod,
+                    str(instrs[idx + 2].argval),
+                    dst_mod,
+                    str(instrs[idx + 5].argval),
+                )
+            continue
+        if (
+            idx + 4 < total
+            and instrs[idx + 1].opname == "LOAD_ATTR"
+            and instrs[idx + 2].opname == "LOAD_ATTR"
+            and instrs[idx + 3].opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+            and instrs[idx + 3].argval == self_var
+            and instrs[idx + 4].opname == "STORE_ATTR"
+        ):
+            src_mod = owner._modules.get(str(instrs[idx + 1].argval))
+            if src_mod is not None:
+                _copy_member_between(
+                    src_mod,
+                    str(instrs[idx + 2].argval),
+                    owner,
+                    str(instrs[idx + 4].argval),
+                )
+            continue
+        if (
+            idx + 4 < total
+            and instrs[idx + 1].opname == "LOAD_ATTR"
+            and instrs[idx + 2].opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+            and instrs[idx + 2].argval == self_var
+            and instrs[idx + 3].opname == "LOAD_ATTR"
+            and instrs[idx + 4].opname == "STORE_ATTR"
+        ):
+            dst_mod = owner._modules.get(str(instrs[idx + 3].argval))
+            if dst_mod is not None:
+                _copy_member_between(
+                    owner,
+                    str(instrs[idx + 1].argval),
+                    dst_mod,
+                    str(instrs[idx + 4].argval),
+                )
+            continue
+        if (
+            idx + 3 < total
+            and instrs[idx + 1].opname == "LOAD_ATTR"
+            and instrs[idx + 2].opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
+            and instrs[idx + 2].argval == self_var
+            and instrs[idx + 3].opname == "STORE_ATTR"
+        ):
+            _copy_member_between(
+                owner,
+                str(instrs[idx + 1].argval),
+                owner,
+                str(instrs[idx + 3].argval),
             )
-            if (
-                i1.opname == "LOAD_ATTR"
-                and i2.opname == "LOAD_ATTR"
-                and i3.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
-                and i3.argval == self_var
-                and i4.opname == "LOAD_ATTR"
-                and i5.opname == "STORE_ATTR"
-                and isinstance(i1.argval, str)
-                and isinstance(i2.argval, str)
-                and isinstance(i4.argval, str)
-                and isinstance(i5.argval, str)
-            ):
-                src_mod = owner._modules.get(i1.argval)
-                dst_mod = owner._modules.get(i4.argval)
-                if src_mod is not None and dst_mod is not None:
-                    _copy_member_between(src_mod, i2.argval, dst_mod, i5.argval)
-                continue
-        if idx + 4 < total:
-            i1, i2, i3, i4 = (
-                instrs[idx + 1],
-                instrs[idx + 2],
-                instrs[idx + 3],
-                instrs[idx + 4],
-            )
-            if (
-                i1.opname == "LOAD_ATTR"
-                and i2.opname == "LOAD_ATTR"
-                and i3.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
-                and i3.argval == self_var
-                and i4.opname == "STORE_ATTR"
-                and isinstance(i1.argval, str)
-                and isinstance(i2.argval, str)
-                and isinstance(i4.argval, str)
-            ):
-                src_mod = owner._modules.get(i1.argval)
-                if src_mod is not None:
-                    _copy_member_between(src_mod, i2.argval, owner, i4.argval)
-                continue
-            if (
-                i1.opname == "LOAD_ATTR"
-                and i2.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
-                and i2.argval == self_var
-                and i3.opname == "LOAD_ATTR"
-                and i4.opname == "STORE_ATTR"
-                and isinstance(i1.argval, str)
-                and isinstance(i3.argval, str)
-                and isinstance(i4.argval, str)
-            ):
-                dst_mod = owner._modules.get(i3.argval)
-                if dst_mod is not None:
-                    _copy_member_between(owner, i1.argval, dst_mod, i4.argval)
-                continue
-        if idx + 3 < total:
-            i1, i2, i3 = instrs[idx + 1], instrs[idx + 2], instrs[idx + 3]
-            if (
-                i1.opname == "LOAD_ATTR"
-                and i2.opname in ("LOAD_FAST", "LOAD_FAST_CHECK")
-                and i2.argval == self_var
-                and i3.opname == "STORE_ATTR"
-                and isinstance(i1.argval, str)
-                and isinstance(i3.argval, str)
-            ):
-                _copy_member_between(owner, i1.argval, owner, i3.argval)
 
 
 def _auto_register_parameter(param: Parameter) -> None:
