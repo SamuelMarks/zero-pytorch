@@ -176,16 +176,16 @@ class _BytecodeOp:
     argval: str | int | None
 
 
-def _is_relevant_instruction(ins: dis.Instruction) -> bool:
-    """Checks whether `ins` is a non-padding semantic bytecode instruction.
+def _is_relevant_instruction(op: _BytecodeOp) -> bool:
+    """Checks whether `op` is a non-padding semantic bytecode instruction.
 
     Args:
-        ins: Disassembled Python bytecode instruction.
+        op: Normalized `_BytecodeOp` instruction record.
 
     Returns:
-        `True` when `ins.opname` is not in `_IGNORED_BYTECODE_OPS`.
+        `True` when `op.opname` is not in `_IGNORED_BYTECODE_OPS`.
     """
-    return ins.opname not in _IGNORED_BYTECODE_OPS
+    return op.opname not in _IGNORED_BYTECODE_OPS
 
 
 def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
@@ -197,18 +197,18 @@ def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
     Returns:
         Ordered list of filtered `_BytecodeOp` records.
     """
-    out: list[_BytecodeOp] = []
-    for ins in filter(_is_relevant_instruction, dis.get_instructions(code)):
+    raw_ops: list[_BytecodeOp] = []
+    for ins in dis.get_instructions(code):
         raw_arg = ins.argval
         clean_arg: str | int | None = (
             raw_arg
             if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)
             else None
         )
-        out.append(
+        raw_ops.append(
             _BytecodeOp(opname=ins.opname, offset=ins.offset, argval=clean_arg)
         )
-    return out
+    return list(filter(_is_relevant_instruction, raw_ops))
 
 
 def _match_self_store_at(

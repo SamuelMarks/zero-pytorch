@@ -931,6 +931,11 @@ def test_symbolic_dim_and_wave3b_exhaustive_branches() -> None:
         IndexSelectBackward,
         RsqrtBackward,
     )
+    from zero_torch.nn.module import (
+        _BytecodeOp,
+        _filtered_instructions,
+        _is_relevant_instruction,
+    )
     from zero_torch.tensor import _ensure_compiler_mode, _traced_mode_if_active
     from zero_torch.tracing import _tracer
 
@@ -1217,6 +1222,26 @@ def test_symbolic_dim_and_wave3b_exhaustive_branches() -> None:
     assert "sub_act" in at_true.sub2._modules
     assert "p_alias" in at_true._parameters
     assert "pulled_w" in at_true._parameters
+    assert _is_relevant_instruction(
+        _BytecodeOp(opname="LOAD_FAST", offset=0, argval="self")
+    )
+    assert not _is_relevant_instruction(
+        _BytecodeOp(opname="NOP", offset=0, argval=None)
+    )
+    assert not _is_relevant_instruction(
+        _BytecodeOp(opname="EXTENDED_ARG", offset=0, argval=1)
+    )
+    assert not _is_relevant_instruction(_BytecodeOp(opname="CACHE", offset=0, argval=0))
+    extended_arg_code = compile(
+        "[" + ", ".join(f"x{i}" for i in range(260)) + "]",
+        "<extended_arg_probe>",
+        "eval",
+    )
+    filtered_ext_ops = _filtered_instructions(extended_arg_code)
+    assert len(filtered_ext_ops) >= 260
+    assert all(
+        op.opname not in {"CACHE", "EXTENDED_ARG", "NOP"} for op in filtered_ext_ops
+    )
 
     # 7. `tensor.py` and `zero_torch/__init__.py` bitwise/logical ops, mode guards, and traced top-level ops
     compiler_config.eager_mode = False
