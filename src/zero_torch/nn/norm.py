@@ -634,7 +634,12 @@ class LocalResponseNorm(Module):
 class RMSNorm(Module):
     """Applies Root Mean Square Layer Normalization over a mini-batch of inputs."""
 
-    __constants__: list[str] = ["normalized_shape", "eps", "elementwise_affine"]
+    __constants__: list[str] = [
+        "normalized_shape",
+        "eps",
+        "elementwise_affine",
+        "zero_centered",
+    ]
     weight: Parameter | None = None
 
     def __init__(
@@ -644,6 +649,7 @@ class RMSNorm(Module):
         elementwise_affine: bool = True,
         device: DeviceLike = None,
         dtype: DTypeLike = None,
+        zero_centered: bool = False,
     ) -> None:
         """Initializes RMSNorm.
 
@@ -653,6 +659,7 @@ class RMSNorm(Module):
             elementwise_affine: If True, this module has learnable per-element affine parameters.
             device: Desired device of parameters.
             dtype: Desired data type of parameters.
+            zero_centered: If True, scales normalized outputs by `(1.0 + weight)` (Gemma-style).
         """
         _ = (device, dtype)
         super().__init__()
@@ -660,8 +667,14 @@ class RMSNorm(Module):
         self.normalized_shape: tuple[int, ...] = norm_tuple
         self.eps: float = eps
         self.elementwise_affine: bool = elementwise_affine
+        self.zero_centered: bool = zero_centered
         if elementwise_affine:
-            self.weight = Parameter(zero_torch.ones(*norm_tuple))
+            init_t = (
+                zero_torch.zeros(*norm_tuple)
+                if zero_centered
+                else zero_torch.ones(*norm_tuple)
+            )
+            self.weight = Parameter(init_t)
         else:
             self.weight = None
         self.register_parameter("weight", self.weight)
@@ -675,7 +688,12 @@ class RMSNorm(Module):
         Returns:
             Normalized tensor.
         """
-        return rms_norm(input, self.normalized_shape, self.weight, self.eps)
+        eff_weight: Tensor | None = (
+            (1.0 + self.weight)
+            if (self.zero_centered and self.weight is not None)
+            else self.weight
+        )
+        return rms_norm(input, self.normalized_shape, eff_weight, self.eps)
 
 
 class SyncBatchNorm(_BatchNormBase):

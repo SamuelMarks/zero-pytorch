@@ -61,6 +61,7 @@ __all__ = [
     "GRUCell",
     "GaussianNLLLoss",
     "GroupNorm",
+    "GroupedQueryAttention",
     "Hardshrink",
     "Hardsigmoid",
     "Hardswish",
@@ -331,6 +332,7 @@ from .rnn import GRU, LSTM, RNN, GRUCell, LSTMCell, RNNBase, RNNCell, RNNCellBas
 from .shuffle import ChannelShuffle
 from .sparse import Embedding, EmbeddingBag
 from .transformer import (
+    GroupedQueryAttention,
     MultiheadAttention,
     RotaryPositionalEmbeddings,
     Transformer,

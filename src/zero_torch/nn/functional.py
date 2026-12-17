@@ -509,6 +509,77 @@ def softmax(
     return exp_x / sum_exp
 
 
+def _binary_concat_tensors(tensors: Sequence[Tensor], dim: int) -> Tensor:
+    """Concatenates a non-empty sequence of tensors via balanced binary 2-input `Concat` nodes.
+
+    Args:
+        tensors: Non-empty sequence of tensors sharing all dimensions except `dim`.
+        dim: Axis along which to concatenate.
+
+    Returns:
+        Concatenated tensor.
+    """
+    current: list[Tensor] = list(tensors)
+    while len(current) > 1:
+        next_level: list[Tensor] = []
+        idx = 0
+        while idx < len(current):
+            if idx + 1 < len(current):
+                next_level.append(
+                    zero_torch.concatenate([current[idx], current[idx + 1]], dim=dim)
+                )
+                idx += 2
+            else:
+                next_level.append(current[idx])
+                idx += 1
+        current = next_level
+    return current[0]
+
+
+def _repeat_kv_heads_nd(tensor: Tensor, kv_heads: int, n_rep: int) -> Tensor:
+    """Repeats each key/value head `n_rep` times along axis `-3` without creating rank-5 intermediates.
+
+    Args:
+        tensor: Key or value tensor of shape `(..., kv_heads, seq_len, head_dim)`.
+        kv_heads: Number of key/value heads.
+        n_rep: Repetition factor per key/value head (`n_rep >= 2`).
+
+    Returns:
+        Expanded tensor of shape `(..., kv_heads * n_rep, seq_len, head_dim)`.
+    """
+    pieces: list[Tensor] = [
+        tensor[..., kv_i : kv_i + 1, :, :]
+        for kv_i in range(kv_heads)
+        for _ in range(n_rep)
+    ]
+    return _binary_concat_tensors(pieces, dim=-3)
+
+
+def _build_traced_causal_bias(scores: Tensor, row_len: int, col_len: int) -> Tensor:
+    """Synthesizes an additive lower-triangular causal mask using pure traced `Slice` and binary `Concat` ops.
+
+    Args:
+        scores: Attention score tensor whose trailing dimensions are `(row_len, col_len)`.
+        row_len: Query sequence length (`L`).
+        col_len: Key/value sequence length (`S`).
+
+    Returns:
+        Additive causal bias tensor of shape `(*scores.shape[:-2], row_len, col_len)`.
+    """
+    zero_row = scores[..., :1, :] * 0.0
+    neg_row = zero_row + (-1e9)
+    rows: list[Tensor] = [
+        zero_row
+        if (r_i + 1) >= col_len
+        else zero_torch.concatenate(
+            [zero_row[..., : r_i + 1], neg_row[..., r_i + 1 :]],
+            dim=-1,
+        )
+        for r_i in range(row_len)
+    ]
+    return _binary_concat_tensors(rows, dim=-2)
+
+
 def scaled_dot_product_attention(
     query: Tensor | float = 0.0,
     key: Tensor | None = None,
@@ -561,16 +632,8 @@ def scaled_dot_product_attention(
             )
         n_rep = q_heads // kv_heads
         if n_rep > 1:
-            k_exp = zero_torch.unsqueeze(k, -3)
-            k_rep = zero_torch.concatenate([k_exp] * n_rep, dim=-3)
-            k = zero_torch.reshape(
-                k_rep, k.shape[:-3] + (q_heads, k.shape[-2], k.shape[-1])
-            )
-            v_exp = zero_torch.unsqueeze(v, -3)
-            v_rep = zero_torch.concatenate([v_exp] * n_rep, dim=-3)
-            v = zero_torch.reshape(
-                v_rep, v.shape[:-3] + (q_heads, v.shape[-2], v.shape[-1])
-            )
+            k = _repeat_kv_heads_nd(k, kv_heads, n_rep)
+            v = _repeat_kv_heads_nd(v, kv_heads, n_rep)
 
     k_t = zero_torch.swapaxes(k, -2, -1)
     scores = zero_torch.matmul(q, k_t) * eff_scale
@@ -578,16 +641,7 @@ def scaled_dot_product_attention(
         l_len = int(q.shape[-2])
         s_len = int(k.shape[-2])
         if _tracer.is_tracing:
-            causal_flat = [
-                -1e9 if c_i > r_i else 0.0
-                for r_i in range(l_len)
-                for c_i in range(s_len)
-            ]
-            causal_bias = zero_torch.reshape(
-                Tensor(causal_flat, dtype=scores.dtype),
-                (l_len, s_len),
-            )
-            scores = scores + causal_bias
+            scores = scores + _build_traced_causal_bias(scores, l_len, s_len)
         else:
             row_idx = zero_torch.unsqueeze(
                 zero_torch.arange(0, l_len, dtype=DType.int64), 1

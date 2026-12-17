@@ -1,14 +1,17 @@
-"""ml-switcheroo-compiler v0.0.4 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-pytorch."""
+"""ml-switcheroo-compiler v0.0.6 FrontendDialectContract, CheckedIso, LayoutSpec, and Archive Hydration for zero-pytorch."""
 
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, TypeVar, Union
 
+from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
+    ConvKernelLayout,
     DialectEqualityWitnesses,
     DialectLawSamples,
     FrontendDialectContract,
@@ -17,9 +20,13 @@ from ml_switcheroo_compiler.contracts import (
     SpatialLayout,
     StateParadigm,
     TensorTree,
+    dialect_default_conv_kernel_layout,
+    dialect_default_spatial_layout,
+    permute_4d_conv_kernel,
+    permute_flattened_spatial_linear_weight,
     verify_frontend_dialect_laws,
 )
-from ml_switcheroo_compiler.core.config import EagerMode
+from ml_switcheroo_compiler.core.config import EagerExecutionScope, EagerMode
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.errors import (
@@ -27,6 +34,8 @@ from ml_switcheroo_compiler.core.errors import (
     InvariantViolationFault,
 )
 from ml_switcheroo_compiler.core.tensor import Tensor as SwitcherooTensor
+from ml_switcheroo_compiler.ops.dispatcher import dispatch_op
+from ml_switcheroo_compiler.verification import build_float_tensor
 from ml_switcheroo_ir import (
     Codec,
     CodecError,
@@ -47,6 +56,8 @@ from zero_torch.tensor import Tensor
 
 if TYPE_CHECKING:
     from typing import TypeAlias
+
+_ModT = TypeVar("_ModT", bound=Module)
 
 _ModuleOutputTree: TypeAlias = Union[
     Tensor,
@@ -100,6 +111,28 @@ class TorchGeneratorSeed:
 
     seed: int
     offset: int = 0
+
+
+@dataclass(frozen=True)
+class TorchLayoutSpec:
+    """Immutable tensor and weight layout witness for the `zero_torch` frontend dialect.
+
+    Attributes:
+        activation_layout: 4-D spatial activation layout (`SpatialLayout.NCHW`).
+        conv_kernel_layout: 4-D 2-D convolution filter layout (`ConvKernelLayout.OIHW`).
+        linear_weight_transposed: Whether 2-D `Linear` weights use `(out_features, in_features)` layout.
+    """
+
+    activation_layout: SpatialLayout = SpatialLayout.NCHW
+    conv_kernel_layout: ConvKernelLayout = ConvKernelLayout.OIHW
+    linear_weight_transposed: bool = True
+
+
+ZERO_TORCH_LAYOUT_SPEC: TorchLayoutSpec = TorchLayoutSpec(
+    activation_layout=dialect_default_spatial_layout("zero_torch"),
+    conv_kernel_layout=dialect_default_conv_kernel_layout("zero_torch"),
+    linear_weight_transposed=True,
+)
 
 
 def _torch_tensor_to_compiler(
@@ -509,21 +542,16 @@ def _project_module_output_tree(
     )
 
 
-def functionalize_torch_module(
-    module: Module,
-) -> Result[CompilerDomainError, FunctionalizedModule[Module]]:
-    """Decompose a stateful OOP `zero_torch.nn.Module` into a pure `FunctionalizedModule` witness.
-
-    Witnesses `StateParadigm.STATEFUL_OOP` and `SpatialLayout.NCHW`: extracts all trainable
-    parameters (`named_parameters`) and non-trainable buffers (`named_buffers`), executes
-    stateless pure forward passes on deep-copied module instances without mutating `module`,
-    and reconstructs independent `Module` instances from updated parameter/buffer trees.
+def _build_functionalized_torch_module(
+    module: _ModT,
+) -> FunctionalizedModule[_ModT]:
+    """Constructs a `FunctionalizedModule` witness preserving the concrete `_ModT` type.
 
     Args:
         module: Stateful OOP `zero_torch.nn.Module` instance.
 
     Returns:
-        `Ok(FunctionalizedModule[Module])`.
+        `FunctionalizedModule[_ModT]` decomposition record.
     """
     init_params: dict[str, SwitcherooTensor] = {
         name: param._tensor for name, param in module.named_parameters()
@@ -535,7 +563,7 @@ def functionalize_torch_module(
     def _reconstruct(
         params_tree: TensorTree,
         buffers_tree: TensorTree,
-    ) -> Result[CompilerDomainError, Module]:
+    ) -> Result[CompilerDomainError, _ModT]:
         """Reconstruct an independent `zero_torch.nn.Module` from pure parameter and buffer trees.
 
         Args:
@@ -543,7 +571,7 @@ def functionalize_torch_module(
             buffers_tree: Mapping of non-trainable buffer compiler tensors.
 
         Returns:
-            `Ok(Module)` with injected parameters and buffers, or `Err`.
+            `Ok(_ModT)` with injected parameters and buffers, or `Err`.
         """
         p_res = _extract_flat_tensor_dict(
             params_tree, "zero_torch.functionalize.params"
@@ -556,7 +584,7 @@ def functionalize_torch_module(
         if isinstance(b_res, Err):
             return b_res
 
-        cloned = copy.deepcopy(module)
+        cloned: _ModT = copy.deepcopy(module)
         for p_name, param_obj in cloned.named_parameters():
             if p_name not in p_res.value:
                 return Err(
@@ -629,14 +657,168 @@ def functionalize_torch_module(
         )
         return Ok((out_res.value, updated_buffers))
 
-    return Ok(
-        FunctionalizedModule(
-            trainable_params=init_params,
-            non_trainable_buffers=init_buffers,
-            pure_forward=_pure_forward,
-            reconstruct=_reconstruct,
-        )
+    return FunctionalizedModule(
+        trainable_params=init_params,
+        non_trainable_buffers=init_buffers,
+        pure_forward=_pure_forward,
+        reconstruct=_reconstruct,
     )
+
+
+def functionalize_torch_module(
+    module: _ModT,
+) -> Result[CompilerDomainError, FunctionalizedModule[_ModT]]:
+    """Decompose a stateful OOP `zero_torch.nn.Module` into a pure `FunctionalizedModule` witness.
+
+    Witnesses `StateParadigm.STATEFUL_OOP` and `SpatialLayout.NCHW`: extracts all trainable
+    parameters (`named_parameters`) and non-trainable buffers (`named_buffers`), executes
+    stateless pure forward passes on deep-copied module instances without mutating `module`,
+    and reconstructs independent `Module` instances from updated parameter/buffer trees.
+
+    Args:
+        module: Stateful OOP `zero_torch.nn.Module` instance.
+
+    Returns:
+        `Ok(FunctionalizedModule[_ModT])`.
+    """
+    return Ok(_build_functionalized_torch_module(module))
+
+
+def hydrate_torch_module_from_archive(
+    module: _ModT,
+    archive: FrozenTensorArchive,
+    mapping: Mapping[str, str],
+    *,
+    transpose_linear: Sequence[str] = (),
+    permute_conv_hwio_to_oihw: Sequence[str] = (),
+    flatten_nhwc_to_nchw_linear: Mapping[str, tuple[int, int, int]] | None = None,
+) -> Result[CompilerDomainError, _ModT]:
+    """Hydrates a `zero_torch.nn.Module` from a `FrozenTensorArchive` with canonical layout permutations.
+
+    Args:
+        module: Initialized `zero_torch.nn.Module` template whose parameters/buffers will be hydrated.
+        archive: Canonical `FrozenTensorArchive` mapping archive entry names to flat float tuples.
+        mapping: Mapping from target `module` parameter/buffer dotted path to `archive` entry key.
+        transpose_linear: Target parameter paths (or archive keys) whose 2-D `(in, out)` archive weights must be transposed to `(out, in)`.
+        permute_conv_hwio_to_oihw: Target parameter paths (or archive keys) whose 4-D `HWIO` archive kernels must be permuted to `OIHW`.
+        flatten_nhwc_to_nchw_linear: Optional mapping from target parameter path (or archive key) to pre-flatten `(H, W, C)` spatial dimensions for `NHWC -> NCHW` linear input feature permutation.
+
+    Returns:
+        `Ok` reconstructed `_ModT` instance with hydrated parameters and buffers, or `Err(CompilerDomainError)`.
+    """
+    f_mod = _build_functionalized_torch_module(module)
+    params_map: dict[str, SwitcherooTensor] = {
+        name: param._tensor for name, param in module.named_parameters()
+    }
+    buffers_map: dict[str, SwitcherooTensor] = {
+        name: buf._tensor for name, buf in module.named_buffers()
+    }
+    archive_dict = archive.to_dict()
+    transpose_set = frozenset(transpose_linear)
+    conv_perm_set = frozenset(permute_conv_hwio_to_oihw)
+    flat_map: Mapping[str, tuple[int, int, int]] = (
+        flatten_nhwc_to_nchw_linear if flatten_nhwc_to_nchw_linear is not None else {}
+    )
+
+    for target_key, archive_key in mapping.items():
+        is_param = target_key in params_map
+        if not is_param and target_key not in buffers_map:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.hydrate_archive",
+                    invariant="known_module_state_key",
+                    context=f"Target state key {target_key!r} not found in module parameters or buffers",
+                )
+            )
+        if archive_key not in archive_dict:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.hydrate_archive",
+                    invariant="known_archive_entry_key",
+                    context=f"Archive key {archive_key!r} not found in FrozenTensorArchive",
+                )
+            )
+        existing = params_map[target_key] if is_param else buffers_map[target_key]
+        target_shape = tuple(int(d) for d in existing.shape if isinstance(d, int))
+        expected_numel = math.prod(target_shape) if target_shape else 1
+        flat_vals = archive_dict[archive_key]
+        if len(flat_vals) != expected_numel:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.hydrate_archive",
+                    invariant="archive_element_count_match",
+                    context=(
+                        f"Expected {expected_numel} elements for {target_key!r} {target_shape}, "
+                        f"got {len(flat_vals)} from {archive_key!r}"
+                    ),
+                )
+            )
+
+        do_conv_perm = target_key in conv_perm_set or archive_key in conv_perm_set
+        do_transpose = target_key in transpose_set or archive_key in transpose_set
+        spatial_hwc = (
+            flat_map[target_key]
+            if target_key in flat_map
+            else flat_map.get(archive_key)
+        )
+
+        if do_conv_perm and len(target_shape) != 4:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.hydrate_archive",
+                    invariant="conv_kernel_rank_4",
+                    context=f"Expected 4-D conv kernel for {target_key!r}, got shape {target_shape}",
+                )
+            )
+        if (do_transpose or spatial_hwc is not None) and len(target_shape) != 2:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_torch.hydrate_archive",
+                    invariant="linear_weight_rank_2",
+                    context=f"Expected 2-D linear weight for {target_key!r}, got shape {target_shape}",
+                )
+            )
+
+        if do_conv_perm:
+            src_shape: tuple[int, ...] = (
+                target_shape[2],
+                target_shape[3],
+                target_shape[1],
+                target_shape[0],
+            )
+        elif do_transpose:
+            src_shape = (target_shape[1], target_shape[0])
+        else:
+            src_shape = target_shape
+
+        hydrated = build_float_tensor(
+            flat_vals,
+            src_shape,
+            dtype=str(existing.dtype.value),
+        )
+        if do_conv_perm:
+            hydrated = permute_4d_conv_kernel(
+                hydrated,
+                ConvKernelLayout.HWIO,
+                ConvKernelLayout.OIHW,
+            )
+        if do_transpose:
+            with EagerExecutionScope(True):
+                hydrated = dispatch_op("Transpose", hydrated, axes=(1, 0))
+        if spatial_hwc is not None:
+            hydrated = permute_flattened_spatial_linear_weight(
+                hydrated,
+                spatial_hwc,
+                SpatialLayout.NHWC,
+                SpatialLayout.NCHW,
+            )
+
+        if is_param:
+            params_map[target_key] = hydrated
+        else:
+            buffers_map[target_key] = hydrated
+
+    return f_mod.reconstruct(params_map, buffers_map)
 
 
 def _compiler_tensors_equal(lhs: SwitcherooTensor, rhs: SwitcherooTensor) -> bool:
@@ -717,7 +899,7 @@ def build_default_torch_dialect_samples() -> DialectLawSamples[
         t_b = Tensor([10, 20, 30], dtype=CompilerDType.int32)
 
         linear_mod = Linear(2, 2, bias=True)
-        _require_not_none(linear_mod.weight).copy_(Tensor([[0.5, -1.0], [1.5, 2.0]]))
+        linear_mod.weight.copy_(Tensor([[0.5, -1.0], [1.5, 2.0]]))
         _require_not_none(linear_mod.bias).copy_(Tensor([0.25, -0.25]))
         linear_mod.register_buffer("step_count", Tensor([1], dtype=CompilerDType.int32))
 
@@ -775,13 +957,16 @@ __all__ = [
     "ZERO_TORCH_DTYPE_CODEC",
     "ZERO_TORCH_DTYPE_STR_EQ",
     "ZERO_TORCH_EQUALITY_WITNESSES",
+    "ZERO_TORCH_LAYOUT_SPEC",
     "ZERO_TORCH_RNG_EQ",
     "ZERO_TORCH_RNG_WITNESS",
     "ZERO_TORCH_TENSOR_EQ",
     "ZERO_TORCH_TENSOR_ISO",
     "TorchDeviceSpec",
     "TorchGeneratorSeed",
+    "TorchLayoutSpec",
     "build_default_torch_dialect_samples",
     "functionalize_torch_module",
+    "hydrate_torch_module_from_archive",
     "verify_zero_torch_dialect_contract",
 ]

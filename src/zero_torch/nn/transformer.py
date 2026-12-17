@@ -16,10 +16,11 @@ from zero_torch.tracing import _tracer
 
 from .activation import GELU
 from .dropout import Dropout
+from .functional import _build_traced_causal_bias, _repeat_kv_heads_nd
 from .functional_norm import apply_rotary_emb as apply_rotary_emb
 from .linear import Linear
 from .module import Module, ModuleList, Parameter
-from .norm import LayerNorm
+from .norm import LayerNorm, RMSNorm
 from .relu import ReLU
 
 
@@ -220,16 +221,9 @@ class MultiheadAttention(Module):
             t_sz = int(tgt_len)
             s_sz = int(src_len)
             if _tracer.is_tracing:
-                causal_flat = [
-                    -1e9 if c_i > r_i else 0.0
-                    for r_i in range(t_sz)
-                    for c_i in range(s_sz)
-                ]
-                causal_bias = zero_torch.reshape(
-                    Tensor(causal_flat, dtype=attn_output_weights.dtype),
-                    (1, t_sz, s_sz),
+                attn_output_weights = attn_output_weights + _build_traced_causal_bias(
+                    attn_output_weights, t_sz, s_sz
                 )
-                attn_output_weights = attn_output_weights + causal_bias
             else:
                 row_idx = zero_torch.unsqueeze(
                     zero_torch.arange(0, t_sz, dtype=DType.int64), 1
@@ -956,12 +950,16 @@ class Transformer(Module):
 class RotaryPositionalEmbeddings(Module):
     """Rotary Positional Embeddings (`RoPE`) module for Gemma 4, Qwen 3, and Llama-family Transformers."""
 
+    cos_cached: Tensor
+    sin_cached: Tensor
+
     def __init__(
         self,
         dim: int,
         max_seq_len: int = 2048,
         base: float = 10000.0,
         interleaved: bool = False,
+        seq_dim: int = -2,
     ) -> None:
         """Initializes `RotaryPositionalEmbeddings` with precomputed cosine and sine frequency buffers.
 
@@ -970,6 +968,7 @@ class RotaryPositionalEmbeddings(Module):
             max_seq_len: Maximum sequence length cached in `cos_cached` and `sin_cached`.
             base: Geometric frequency base (`theta`, e.g. `10000.0` or `1000000.0`).
             interleaved: Whether to rotate adjacent even/odd feature pairs instead of split halves.
+            seq_dim: Default sequence dimension for 4-D inputs (`-2`/`2` for `(B, H, T, D)`, `1` for `(B, T, H, D)`).
         """
         super().__init__()
         if dim <= 0 or dim % 2 != 0:
@@ -978,43 +977,233 @@ class RotaryPositionalEmbeddings(Module):
         self.max_seq_len: int = max_seq_len
         self.base: float = float(base)
         self.interleaved: bool = interleaved
+        self.seq_dim: int = seq_dim
 
         exponents = zero_torch.arange(0, dim, 2, dtype=DType.float32) / float(dim)
         inv_freq = 1.0 / zero_torch.power(self.base, exponents)
         positions = zero_torch.arange(0, max_seq_len, dtype=DType.float32)
         freqs = zero_torch.unsqueeze(positions, 1) * zero_torch.unsqueeze(inv_freq, 0)
-        self.cos_cached: Tensor = zero_torch.cos(freqs)
-        self.sin_cached: Tensor = zero_torch.sin(freqs)
-        self.register_buffer("cos_cached", self.cos_cached)
-        self.register_buffer("sin_cached", self.sin_cached)
+        self.register_buffer("cos_cached", zero_torch.cos(freqs))
+        self.register_buffer("sin_cached", zero_torch.sin(freqs))
 
-    def forward(self, x: Tensor, input_pos: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        input_pos: Tensor | None = None,
+        seq_dim: int = -2,
+    ) -> Tensor:
         """Applies rotary positional embeddings to `x`.
 
         Args:
             x: Query or key tensor of shape `(B, H, T, D)`, `(B, T, H, D)`, `(B, T, D)`, or `(T, D)`.
             input_pos: Optional integer position index tensor of shape `(T,)` or `(B, T)`.
+            seq_dim: Sequence axis of `x` (`-2`/`2` for `(B, H, T, D)`, `1` for `(B, T, H, D)`).
 
         Returns:
             Rotary-embedded tensor matching `x.shape`.
         """
+        eff_seq_dim = self.seq_dim if seq_dim == -2 else seq_dim
+        ndim = len(x.shape)
+        norm_sd = eff_seq_dim if eff_seq_dim >= 0 else ndim + eff_seq_dim
         if input_pos is not None:
             cos_sel = self.cos_cached[input_pos]
             sin_sel = self.sin_cached[input_pos]
-            if len(x.shape) == 4 and len(cos_sel.shape) == 3:
-                cos_sel = zero_torch.unsqueeze(cos_sel, 1)
-                sin_sel = zero_torch.unsqueeze(sin_sel, 1)
-            return apply_rotary_emb(x, cos_sel, sin_sel, interleaved=self.interleaved)
+            if ndim == 4 and len(cos_sel.shape) == 3:
+                unsq_dim = 2 if norm_sd == 1 else 1
+                cos_sel = zero_torch.unsqueeze(cos_sel, unsq_dim)
+                sin_sel = zero_torch.unsqueeze(sin_sel, unsq_dim)
+            return apply_rotary_emb(
+                x,
+                cos_sel,
+                sin_sel,
+                interleaved=self.interleaved,
+                seq_dim=eff_seq_dim,
+            )
 
-        if len(x.shape) == 4:
-            seq_len = int(x.shape[2])
-        elif len(x.shape) == 3:
-            seq_len = int(x.shape[1])
-        else:
-            seq_len = int(x.shape[0])
+        seq_len = int(x.shape[norm_sd])
         return apply_rotary_emb(
             x,
             self.cos_cached[:seq_len],
             self.sin_cached[:seq_len],
             interleaved=self.interleaved,
+            seq_dim=eff_seq_dim,
         )
+
+
+class GroupedQueryAttention(Module):
+    """Grouped-Query Attention (`GQA`) module with optional QK-RMSNorm, RoPE, and buffer-backed causal mask."""
+
+    causal_bias: Tensor
+
+    def __init__(
+        self,
+        embed_dim: int,
+        num_heads: int,
+        num_kv_heads: int | None = None,
+        head_dim: int | None = None,
+        bias: bool = False,
+        use_qk_norm: bool = False,
+        qk_norm_eps: float = 1e-6,
+        qk_zero_centered_rmsnorm: bool = False,
+        rope_theta: float | None = None,
+        max_seq_len: int = 2048,
+        is_causal: bool = False,
+    ) -> None:
+        """Initializes `GroupedQueryAttention` with projection layers, optional QK-RMSNorm/RoPE, and `causal_bias` buffer.
+
+        Args:
+            embed_dim: Input and output model hidden dimension.
+            num_heads: Number of query attention heads (`H_q`).
+            num_kv_heads: Number of key/value heads (`H_kv`, defaults to `num_heads`; must divide `num_heads`).
+            head_dim: Per-head feature dimension (defaults to `embed_dim // num_heads`).
+            bias: Whether `q_proj`, `k_proj`, `v_proj`, and `o_proj` include learnable bias vectors.
+            use_qk_norm: Whether to apply per-head `RMSNorm` to projected queries and keys before RoPE.
+            qk_norm_eps: Epsilon added for numerical stability in `q_norm` and `k_norm`.
+            qk_zero_centered_rmsnorm: Whether `q_norm` and `k_norm` use Gemma-style `(1.0 + weight)` scaling.
+            rope_theta: Optional geometric RoPE base frequency (`theta`); disables internal RoPE when `None`.
+            max_seq_len: Maximum sequence length pre-allocated in `causal_bias` (and `rope` if enabled).
+            is_causal: Default causal masking flag applied during `forward`.
+        """
+        super().__init__()
+        resolved_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+        if (
+            num_heads <= 0
+            or resolved_kv_heads <= 0
+            or num_heads % resolved_kv_heads != 0
+        ):
+            raise ValueError(
+                f"num_heads ({num_heads}) must be positive and divisible by num_kv_heads ({resolved_kv_heads})"
+            )
+        if head_dim is None and embed_dim % num_heads != 0:
+            raise ValueError(
+                f"embed_dim ({embed_dim}) must be divisible by num_heads ({num_heads}) when head_dim is None"
+            )
+        resolved_head_dim = (embed_dim // num_heads) if head_dim is None else head_dim
+        if resolved_head_dim <= 0:
+            raise ValueError(f"head_dim must be positive, got {resolved_head_dim}")
+
+        self.embed_dim: int = embed_dim
+        self.num_heads: int = num_heads
+        self.num_kv_heads: int = resolved_kv_heads
+        self.num_kv_groups: int = num_heads // resolved_kv_heads
+        self.head_dim: int = resolved_head_dim
+        self.use_qk_norm: bool = use_qk_norm
+        self.qk_norm_eps: float = qk_norm_eps
+        self.qk_zero_centered_rmsnorm: bool = qk_zero_centered_rmsnorm
+        self.rope_theta: float | None = rope_theta
+        self.max_seq_len: int = max_seq_len
+        self.is_causal: bool = is_causal
+        self.scale: float = 1.0 / math.sqrt(float(resolved_head_dim))
+
+        q_dim = num_heads * resolved_head_dim
+        kv_dim = resolved_kv_heads * resolved_head_dim
+        self.q_proj: Linear = Linear(embed_dim, q_dim, bias=bias)
+        self.k_proj: Linear = Linear(embed_dim, kv_dim, bias=bias)
+        self.v_proj: Linear = Linear(embed_dim, kv_dim, bias=bias)
+        self.o_proj: Linear = Linear(q_dim, embed_dim, bias=bias)
+
+        self.q_norm: RMSNorm | None
+        self.k_norm: RMSNorm | None
+        if use_qk_norm:
+            self.q_norm = RMSNorm(
+                resolved_head_dim,
+                eps=qk_norm_eps,
+                zero_centered=qk_zero_centered_rmsnorm,
+            )
+            self.k_norm = RMSNorm(
+                resolved_head_dim,
+                eps=qk_norm_eps,
+                zero_centered=qk_zero_centered_rmsnorm,
+            )
+        else:
+            self.q_norm = None
+            self.k_norm = None
+
+        self.rope: RotaryPositionalEmbeddings | None
+        if rope_theta is not None:
+            self.rope = RotaryPositionalEmbeddings(
+                dim=resolved_head_dim,
+                max_seq_len=max_seq_len,
+                base=rope_theta,
+            )
+        else:
+            self.rope = None
+
+        row_idx = zero_torch.unsqueeze(
+            zero_torch.arange(0, max_seq_len, dtype=DType.int64), 1
+        )
+        col_idx = zero_torch.unsqueeze(
+            zero_torch.arange(0, max_seq_len, dtype=DType.int64), 0
+        )
+        causal_2d = zero_torch.where(
+            col_idx > row_idx,
+            zero_torch.full((max_seq_len, max_seq_len), -1e9),
+            zero_torch.zeros((max_seq_len, max_seq_len)),
+        )
+        self.register_buffer(
+            "causal_bias",
+            zero_torch.reshape(causal_2d, (1, 1, max_seq_len, max_seq_len)),
+        )
+
+    def forward(
+        self,
+        x: Tensor,
+        key: Tensor | None = None,
+        value: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        input_pos: Tensor | None = None,
+        is_causal: bool | None = None,
+    ) -> Tensor:
+        """Computes grouped-query attention over `x` (and optional `key`/`value` context).
+
+        Args:
+            x: Query hidden states of shape `(B, T_q, embed_dim)`.
+            key: Optional key hidden states of shape `(B, T_kv, embed_dim)` (defaults to `x`).
+            value: Optional value hidden states of shape `(B, T_kv, embed_dim)` (defaults to `key`).
+            attn_mask: Optional additive attention mask broadcastable to `(B, num_heads, T_q, T_kv)`.
+            input_pos: Optional position index tensor forwarded to `self.rope` when RoPE is enabled.
+            is_causal: Optional override for `self.is_causal`; slices `self.causal_bias` when `True`.
+
+        Returns:
+            Output hidden states of shape `(B, T_q, embed_dim)`.
+        """
+        k_src = x if key is None else key
+        v_src = k_src if value is None else value
+        bsz = x.shape[0]
+        q_len = int(x.shape[1])
+        kv_len = int(k_src.shape[1])
+
+        q = self.q_proj(x).reshape(bsz, q_len, self.num_heads, self.head_dim)
+        k = self.k_proj(k_src).reshape(bsz, kv_len, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(v_src).reshape(bsz, kv_len, self.num_kv_heads, self.head_dim)
+
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        if self.rope is not None:
+            q = self.rope(q, input_pos=input_pos, seq_dim=-2)
+            k = self.rope(k, input_pos=input_pos, seq_dim=-2)
+
+        if self.num_kv_groups > 1:
+            k = _repeat_kv_heads_nd(k, self.num_kv_heads, self.num_kv_groups)
+            v = _repeat_kv_heads_nd(v, self.num_kv_heads, self.num_kv_groups)
+
+        scores = zero_torch.matmul(q, zero_torch.swapaxes(k, -2, -1)) * self.scale
+        eff_causal = self.is_causal if is_causal is None else is_causal
+        if attn_mask is not None:
+            scores = scores + attn_mask
+        elif eff_causal:
+            scores = scores + self.causal_bias[:, :, :q_len, :kv_len]
+
+        weights = zero_torch.nn.functional.softmax(scores, dim=-1)
+        ctx = (
+            zero_torch.matmul(weights, v)
+            .transpose(1, 2)
+            .reshape(bsz, q_len, self.num_heads * self.head_dim)
+        )
+        return self.o_proj(ctx)

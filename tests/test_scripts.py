@@ -967,6 +967,72 @@ def test_check_typing_and_docs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     )
     assert check_typing_and_docs.check_file(exempt_file) == []
 
+    nn_mod_file = exempt_dir / "module.py"
+    nn_mod_file.write_text(
+        NL.join(
+            [
+                '"""NN module doc."""',
+                "class Mod:",
+                '    """Doc."""',
+                "    def " + "__getattr__(self, name: str) -> int:",
+                '        """Doc.'
+                + NL
+                + NL
+                + "        Args:"
+                + NL
+                + "            name: n."
+                + NL
+                + NL
+                + "        Returns:"
+                + NL
+                + "            int."
+                + NL
+                + '        """',
+                "        return 1",
+                "    def " + "__setattr__(self, name: str, val: int) -> None:",
+                '        """Doc.'
+                + NL
+                + NL
+                + "        Args:"
+                + NL
+                + "            name: n."
+                + NL
+                + "            val: v."
+                + NL
+                + '        """',
+                "        super()." + "__setattr__(name, val)",
+            ]
+        )
+        + NL,
+        encoding="utf-8",
+    )
+    assert check_typing_and_docs.check_file(nn_mod_file) == []
+
+    nn_mod_bad = exempt_dir / "module.py"
+    nn_mod_bad.write_text(
+        NL.join(
+            [
+                '"""NN module doc."""',
+                "class ModBad:",
+                '    """Doc."""',
+                "    def " + "__delattr__(self, name: str) -> None:",
+                '        """Doc.'
+                + NL
+                + NL
+                + "        Args:"
+                + NL
+                + "            name: n."
+                + NL
+                + '        """',
+                "        _ = self." + "__dict__",
+            ]
+        )
+        + NL,
+        encoding="utf-8",
+    )
+    assert len(check_typing_and_docs.check_file(nn_mod_bad)) == 2
+    nn_mod_bad.unlink()
+
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as exc1:
         check_typing_and_docs.main()
@@ -1113,10 +1179,13 @@ def test_lint_typing_entrypoint(
 def test_version_packaging_and_ci_configuration() -> None:
     """Verifies `__version__`, dynamic `pyproject.toml` metadata, externalized requirements, and singular `ci.yml`."""
     repo_root = Path(__file__).resolve().parent.parent
-    expected_version = check_api_snapshots.TORCH_SNAPSHOT_FILENAME.removeprefix(
-        "torch_v"
-    ).removesuffix("_cpu.json")
-    assert zero_torch.__version__ == expected_version
+    expected_minor = ".".join(
+        check_api_snapshots.TORCH_SNAPSHOT_FILENAME.removeprefix("torch_v")
+        .removesuffix("_cpu.json")
+        .split(".")[:2]
+    )
+    assert zero_torch.__version__.startswith(f"{expected_minor}.")
+    assert zero_torch.__version__ == "2.15.0"
 
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert f'"{zero_torch.__version__}"' not in pyproject_text

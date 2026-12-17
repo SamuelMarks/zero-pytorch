@@ -292,6 +292,8 @@ def verify_ecosystem_snapshot(
                         if inspect.isclass(sym_obj)
                         else {}
                     )
+                    raw_ann = cls_members.get("__annotations__")
+                    cls_annotations = raw_ann if isinstance(raw_ann, dict) else {}
                     for sp in raw_params:
                         if not isinstance(sp, dict):
                             continue
@@ -328,6 +330,7 @@ def verify_ecosystem_snapshot(
                                 pname not in actual_params
                                 and f"{pname}_" not in actual_params
                                 and pname not in cls_members
+                                and pname not in cls_annotations
                             ):
                                 missing.append(param_tag)
 

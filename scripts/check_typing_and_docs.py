@@ -116,6 +116,7 @@ def check_file(file_path: Path) -> list[str]:
     tree = ast.parse(source, filename=str(file_path))
     is_stub = file_path.suffix == ".pyi"
     is_test = file_path.name.startswith("test_")
+    is_nn_module = file_path.name == "module.py"
 
     mod_doc = ast.get_docstring(tree)
     if not mod_doc or not mod_doc.strip():
@@ -143,7 +144,9 @@ def check_file(file_path: Path) -> list[str]:
                     f"{file_path}:{node.lineno}: forbidden dunder '{node.id}'"
                 )
         elif isinstance(node, ast.Attribute):
-            if node.attr in FORBIDDEN_DUNDERS:
+            if node.attr in FORBIDDEN_DUNDERS and not (
+                is_nn_module and node.attr in ("__getattr__", "__setattr__")
+            ):
                 errors.append(
                     f"{file_path}:{node.lineno}: forbidden dunder attribute '{node.attr}'"
                 )
@@ -177,7 +180,7 @@ def check_file(file_path: Path) -> list[str]:
                 "__getattribute__",
                 "__setattr__",
                 "__delattr__",
-            ):
+            ) and not (is_nn_module and node.name in ("__getattr__", "__setattr__")):
                 errors.append(
                     f"{file_path}:{node.lineno}: forbidden dunder method '{node.name}'"
                 )

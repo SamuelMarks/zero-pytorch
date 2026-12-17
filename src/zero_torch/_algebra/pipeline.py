@@ -401,7 +401,11 @@ class _OnnxEvalBackendAdapter:
             return _invoke_backend_execute_op(
                 self._inner, "Take", args[0], args[1], axis=ax_int
             )
-        if op_name == "ConvGeneralDilated" and len(args) >= 2:
+        if (
+            op_name == "ConvGeneralDilated"
+            and len(args) >= 2
+            and not (len(args) >= 3 and isinstance(args[2], ConvConfig))
+        ):
             return self._execute_conv_general_dilated(args[0], args[1], kwargs)
         if op_name == "ReduceWindow" and len(args) >= 1:
             return self._execute_reduce_window(args[0], kwargs)

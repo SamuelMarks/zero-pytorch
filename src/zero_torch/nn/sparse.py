@@ -5,7 +5,6 @@ from __future__ import annotations
 from ml_switcheroo_compiler.core.dtype import DType
 
 import zero_torch
-from zero_torch._types import _require_not_none
 from zero_torch.nn.init import normal_
 from zero_torch.tensor import Tensor, _flatten_nested
 
@@ -42,7 +41,7 @@ class Embedding(Module):
         "scale_grad_by_freq",
         "sparse",
     ]
-    weight: Parameter | None = None
+    weight: Parameter
     _freeze: bool = False
 
     def __init__(
@@ -102,9 +101,8 @@ class Embedding(Module):
 
     def reset_parameters(self) -> None:
         """Initializes `self.weight` from $N(0, 1)$ and zeroes out `padding_idx` if set."""
-        w = _require_not_none(self.weight)
-        normal_(w)
-        _zero_padding_row(w, self.padding_idx)
+        normal_(self.weight)
+        _zero_padding_row(self.weight, self.padding_idx)
 
     def forward(self, input: Tensor) -> Tensor:
         """Looks up embedding vectors for the given input indices.
@@ -115,10 +113,9 @@ class Embedding(Module):
         Returns:
             Embedded tensor of shape (*input.shape, embedding_dim).
         """
-        w = _require_not_none(self.weight)
         return zero_torch.nn.functional.embedding(
             input,
-            w,
+            self.weight,
             padding_idx=self.padding_idx,
             max_norm=self.max_norm,
             norm_type=self.norm_type,
@@ -141,7 +138,7 @@ class EmbeddingBag(Module):
         "include_last_offset",
         "padding_idx",
     ]
-    weight: Parameter | None = None
+    weight: Parameter
 
     def __init__(
         self,
@@ -198,9 +195,8 @@ class EmbeddingBag(Module):
 
     def reset_parameters(self) -> None:
         """Initializes `self.weight` from $N(0, 1)$ and zeroes out `padding_idx` if set."""
-        w = _require_not_none(self.weight)
-        normal_(w)
-        _zero_padding_row(w, self.padding_idx)
+        normal_(self.weight)
+        _zero_padding_row(self.weight, self.padding_idx)
 
     def _reduce_bag(self, bag_emb: Tensor, axis: int) -> Tensor:
         """Reduces `bag_emb` along `axis` according to `self.mode`.
@@ -234,10 +230,9 @@ class EmbeddingBag(Module):
         Returns:
             Aggregated embedding tensor of shape (num_bags, embedding_dim).
         """
-        w = _require_not_none(self.weight)
         embedded = zero_torch.nn.functional.embedding(
             input,
-            w,
+            self.weight,
             padding_idx=self.padding_idx,
             max_norm=self.max_norm,
             norm_type=self.norm_type,

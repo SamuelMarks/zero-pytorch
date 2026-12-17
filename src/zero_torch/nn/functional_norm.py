@@ -265,6 +265,30 @@ def normalize(*args: OpArg, **kwargs: OpArg) -> Tensor:
     return _wrap(l2_normalize(input_t, axis=dim, epsilon=eps))
 
 
+def _traced_last_axis_mean_squares(sq: Tensor, last_dim: int) -> Tensor:
+    """Computes `mean(sq, axis=-1, keepdims=True)` via balanced `Slice` + `Add` halving for WASM-SIMD multi-norm safety.
+
+    Args:
+        sq: Squared activation tensor whose trailing dimension has size `last_dim >= 1`.
+        last_dim: Concrete integer size of the trailing dimension.
+
+    Returns:
+        Mean-square tensor with trailing dimension reduced to `1`.
+    """
+    cur = sq
+    width = last_dim
+    acc_odd: Tensor | None = None
+    while width > 1:
+        half_w = width // 2
+        if width % 2 == 1:
+            tail = cur[..., width - 1 : width]
+            acc_odd = tail if acc_odd is None else (acc_odd + tail)
+        cur = cur[..., :half_w] + cur[..., half_w : 2 * half_w]
+        width = half_w
+    total = cur if acc_odd is None else (cur + acc_odd)
+    return total * (1.0 / float(last_dim))
+
+
 def rms_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
     """Applies Root Mean Square Layer Normalization over `normalized_shape`.
 
@@ -287,7 +311,25 @@ def rms_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
 
     ndim = len(norm_shape)
     axes = tuple(range(len(x.shape) - ndim, len(x.shape)))
-    ms = zero_torch.mean(x * x, axis=axes, keepdims=True)
+    sq = x * x
+    if (
+        _tracer.is_tracing
+        and len(axes) > 0
+        and not any(isinstance(x.shape[ax], _SymbolicDim) for ax in axes)
+    ):
+        lead_dims = x.shape[: len(x.shape) - ndim]
+        flat_norm = 1
+        for ax in axes:
+            flat_norm *= max(1, int(x.shape[ax]))
+        sq_flat = sq if ndim == 1 else zero_torch.reshape(sq, (*lead_dims, flat_norm))
+        ms_flat = _traced_last_axis_mean_squares(sq_flat, flat_norm)
+        ms = (
+            ms_flat
+            if ndim == 1
+            else zero_torch.reshape(ms_flat, (*lead_dims, *(1,) * ndim))
+        )
+    else:
+        ms = zero_torch.mean(sq, axis=axes, keepdims=True)
     out = x * zero_torch.rsqrt(ms + eps)
     if weight is not None:
         out = out * weight
@@ -299,6 +341,7 @@ def apply_rotary_emb(
     cos: Tensor,
     sin: Tensor,
     interleaved: bool = False,
+    seq_dim: int = -2,
 ) -> Tensor:
     """Applies rotary positional embeddings (`RoPE`) to query or key tensor `x`.
 
@@ -311,6 +354,7 @@ def apply_rotary_emb(
         cos: Cosine frequency table broadcastable to `x`'s half-dimension `D // 2` (or `D`).
         sin: Sine frequency table broadcastable to `x`'s half-dimension `D // 2` (or `D`).
         interleaved: If `True`, rotates `(x[..., ::2], x[..., 1::2])`; otherwise `(x[..., :D//2], x[..., D//2:])`.
+        seq_dim: Sequence axis of `x` (`-2` or `2` for `(B, H, T, D)`, `1` for `(B, T, H, D)`).
 
     Returns:
         Rotary-embedded tensor with the same shape as `x`.
@@ -322,7 +366,10 @@ def apply_rotary_emb(
 
     if len(x.shape) == 4 and len(cos_h.shape) == 2:
         seq_t = int(cos_h.shape[0])
-        if int(x.shape[1]) == seq_t and int(x.shape[2]) != seq_t:
+        norm_sd = seq_dim if seq_dim >= 0 else 4 + seq_dim
+        if norm_sd == 1 or (
+            seq_dim == -2 and int(x.shape[1]) == seq_t and int(x.shape[2]) != seq_t
+        ):
             bshape = (1, seq_t, 1, half)
         else:
             bshape = (1, 1, seq_t, half)
@@ -334,8 +381,10 @@ def apply_rotary_emb(
         sin_h = zero_torch.reshape(sin_h, (1, seq_t, half))
 
     if interleaved:
-        x_even = x[..., ::2]
-        x_odd = x[..., 1::2]
+        lead_shape = x.shape[:-1]
+        paired = zero_torch.reshape(x, (*lead_shape, half, 2))
+        x_even = zero_torch.reshape(paired[..., :1], (*lead_shape, half))
+        x_odd = zero_torch.reshape(paired[..., 1:2], (*lead_shape, half))
         out_even = x_even * cos_h - x_odd * sin_h
         out_odd = x_odd * cos_h + x_even * sin_h
         return zero_torch.reshape(

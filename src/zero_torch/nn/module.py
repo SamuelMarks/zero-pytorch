@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import Enum
 from types import CodeType, FrameType, FunctionType, TracebackType
 from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar, Union, overload
 
@@ -165,6 +166,27 @@ _ACTIVE_TORCH_MODULE_INIT_STACK: ContextVar[tuple[_ModuleInitFrame, ...]] = Cont
 )
 
 _IGNORED_BYTECODE_OPS: frozenset[str] = frozenset({"CACHE", "EXTENDED_ARG", "NOP"})
+
+
+class _AttrLookupSentinel(Enum):
+    """Sentinel distinguishing absent static class/instance attributes from `None`."""
+
+    MISSING = "MISSING"
+
+
+_INTERNAL_MODULE_STATE_NAMES: frozenset[str] = frozenset(
+    {
+        "_instance_state_initialized",
+        "_modules",
+        "_parameters",
+        "_buffers",
+        "_non_persistent_buffers_set",
+        "_forward_pre_hooks",
+        "_forward_hooks",
+        "_backward_hooks",
+        "_next_hook_id",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -693,16 +715,104 @@ class Module(_ModuleLifecycleBase):
     def _ensure_module_state(self) -> None:
         """Idempotently initializes per-instance submodule, parameter, buffer, and hook dictionaries."""
         if not self._instance_state_initialized:
-            self._instance_state_initialized = True
-            self._modules = {}
-            self._parameters = {}
-            self._buffers = {}
-            self._non_persistent_buffers_set = set()
-            self._forward_pre_hooks = {}
-            self._forward_hooks = {}
-            self._backward_hooks = {}
-            self._next_hook_id = 0
-            self.training = True
+            super().__setattr__("_instance_state_initialized", True)
+            super().__setattr__("_modules", {})
+            super().__setattr__("_parameters", {})
+            super().__setattr__("_buffers", {})
+            super().__setattr__("_non_persistent_buffers_set", set())
+            super().__setattr__("_forward_pre_hooks", {})
+            super().__setattr__("_forward_hooks", {})
+            super().__setattr__("_backward_hooks", {})
+            super().__setattr__("_next_hook_id", 0)
+            super().__setattr__("training", True)
+
+    def _has_static_attr_slot(self, name: str) -> bool:
+        """Checks whether `name` already occupies a static instance or class slot on `self`.
+
+        Args:
+            name: Attribute name to inspect statically without triggering `__getattr__`.
+
+        Returns:
+            `True` when `name` exists statically on `self` or `type(self)`, else `False`.
+        """
+        return (
+            inspect.getattr_static(self, name, _AttrLookupSentinel.MISSING)
+            is not _AttrLookupSentinel.MISSING
+        )
+
+    def __getattr__(self, name: str) -> Tensor | Parameter | Module:
+        """Resolves registered parameters, buffers, and child modules by attribute name.
+
+        Args:
+            name: Attribute name to look up.
+
+        Returns:
+            Registered `Parameter`, buffer `Tensor`, or child `Module`.
+        """
+        if name in self._parameters:
+            return self._parameters[name]
+        if name in self._buffers:
+            return self._buffers[name]
+        if name in self._modules:
+            return self._modules[name]
+        raise AttributeError(
+            f"'{type(self).__name__}' object has no attribute '{name}'"
+        )
+
+    def __setattr__(
+        self,
+        name: str,
+        value: Tensor | Parameter | Module | _ModuleInitArg,
+    ) -> None:
+        """Assigns attributes while keeping `_parameters`, `_buffers`, and `_modules` consistent.
+
+        Args:
+            name: Attribute name to assign.
+            value: Attribute value (`Parameter`, buffer `Tensor`, child `Module`, or metadata).
+        """
+        if name in _INTERNAL_MODULE_STATE_NAMES:
+            super().__setattr__(name, value)
+            return
+        in_init = bool(_ACTIVE_TORCH_MODULE_INIT_STACK.get())
+        if isinstance(value, Parameter):
+            if (
+                name in self._parameters
+                or name in self._buffers
+                or name in self._modules
+                or not in_init
+            ):
+                self.register_parameter(name, value)
+                if not self._has_static_attr_slot(name):
+                    return
+            super().__setattr__(name, value)
+            return
+        if isinstance(value, Module):
+            if (
+                name in self._modules
+                or name in self._parameters
+                or name in self._buffers
+                or not in_init
+            ):
+                self.add_module(name, value)
+                if not self._has_static_attr_slot(name):
+                    return
+            super().__setattr__(name, value)
+            return
+        if name in self._buffers:
+            was_persistent = name not in self._non_persistent_buffers_set
+            if isinstance(value, Tensor) or value is None:
+                self.register_buffer(name, value, persistent=was_persistent)
+                if value is not None and not self._has_static_attr_slot(name):
+                    return
+                super().__setattr__(name, value)
+                return
+            self._buffers.pop(name, None)
+            self._non_persistent_buffers_set.discard(name)
+        elif name in self._parameters:
+            self._parameters.pop(name, None)
+        elif name in self._modules:
+            self._modules.pop(name, None)
+        super().__setattr__(name, value)
 
     def _as_module(self) -> Module:
         """Returns `self` typed as `Module`.
@@ -901,10 +1011,13 @@ class Module(_ModuleLifecycleBase):
         """
         self._parameters.pop(name, None)
         self._buffers.pop(name, None)
+        self._non_persistent_buffers_set.discard(name)
         if module is not None:
             self._modules[name] = module
         else:
             self._modules.pop(name, None)
+        if self._has_static_attr_slot(name):
+            super().__setattr__(name, module)
 
     def register_parameter(self, name: str, param: Parameter | None) -> None:
         """Adds a parameter to the module.
@@ -915,10 +1028,13 @@ class Module(_ModuleLifecycleBase):
         """
         self._modules.pop(name, None)
         self._buffers.pop(name, None)
+        self._non_persistent_buffers_set.discard(name)
         if param is not None:
             self._parameters[name] = param
         else:
             self._parameters.pop(name, None)
+        if self._has_static_attr_slot(name):
+            super().__setattr__(name, param)
 
     def register_buffer(
         self, name: str, tensor: Tensor | None, persistent: bool = True
@@ -941,6 +1057,8 @@ class Module(_ModuleLifecycleBase):
         else:
             self._buffers.pop(name, None)
             self._non_persistent_buffers_set.discard(name)
+        if self._has_static_attr_slot(name):
+            super().__setattr__(name, tensor)
 
     def named_buffers(
         self,

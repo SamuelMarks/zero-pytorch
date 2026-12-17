@@ -6,7 +6,7 @@ import math
 
 import zero_torch
 import zero_torch.nn.functional as F
-from zero_torch._types import DeviceLike, DTypeLike, OpArg, _require_not_none
+from zero_torch._types import DeviceLike, DTypeLike, OpArg
 from zero_torch.nn.init import _calculate_fan_in_and_fan_out, kaiming_uniform_, uniform_
 from zero_torch.tensor import Tensor
 
@@ -17,7 +17,7 @@ class Linear(Module):
     """Applies an affine linear transformation to the incoming data: `y = xA^T + b`."""
 
     __constants__: list[str] = ["in_features", "out_features"]
-    weight: Parameter | None = None
+    weight: Parameter
 
     def __init__(
         self,
@@ -56,10 +56,9 @@ class Linear(Module):
 
     def reset_parameters(self) -> None:
         """Resets weight and bias using Kaiming uniform initialization."""
-        w = _require_not_none(self.weight)
-        kaiming_uniform_(w, a=math.sqrt(5))
+        kaiming_uniform_(self.weight, a=math.sqrt(5))
         if self.bias is not None:
-            fan_in, _ = _calculate_fan_in_and_fan_out(w)
+            fan_in, _ = _calculate_fan_in_and_fan_out(self.weight)
             bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.0
             uniform_(self.bias, -bound, bound)
 
@@ -72,14 +71,14 @@ class Linear(Module):
         Returns:
             Output tensor of shape `(*, out_features)`.
         """
-        return F.linear(input, _require_not_none(self.weight), self.bias)
+        return F.linear(input, self.weight, self.bias)
 
 
 class Bilinear(Module):
     """Applies a bilinear transformation to the incoming data: `y = x_1^T A x_2 + b`."""
 
     __constants__: list[str] = ["in1_features", "in2_features", "out_features"]
-    weight: Parameter | None = None
+    weight: Parameter
 
     def __init__(
         self,
@@ -117,9 +116,8 @@ class Bilinear(Module):
 
     def reset_parameters(self) -> None:
         """Resets weight and bias using uniform bounds `[-1/sqrt(in1), 1/sqrt(in1)]`."""
-        w = _require_not_none(self.weight)
         bound = 1.0 / math.sqrt(self.in1_features) if self.in1_features > 0 else 0.0
-        uniform_(w, -bound, bound)
+        uniform_(self.weight, -bound, bound)
         if self.bias is not None:
             uniform_(self.bias, -bound, bound)
 
@@ -133,4 +131,4 @@ class Bilinear(Module):
         Returns:
             Output tensor of shape `(*, out_features)`.
         """
-        return F.bilinear(input1, input2, _require_not_none(self.weight), self.bias)
+        return F.bilinear(input1, input2, self.weight, self.bias)
