@@ -1,6 +1,8 @@
-"""Exhaustive tests covering 100% of functions, lines, and branches in `zero_torch._algebra` and v0.0.4/v0.0.9 parity endpoints."""
+"""Exhaustive tests covering 100% of functions, lines, and branches in `zero_torch._algebra`, Tier-0 `ml_switcheroo_types` v0.0.2 witnesses, and PyTorch 2.16.0 endpoints."""
 
 from __future__ import annotations
+
+from datetime import timedelta
 
 import pytest
 from ml_switcheroo_compiler.core.config import EagerMode
@@ -9,19 +11,19 @@ from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.errors import InvariantViolationFault
 from ml_switcheroo_compiler.tracing.tracer import _tracer
 from ml_switcheroo_ir import (
+    LogicalGraph,
+    LogicalNode,
+)
+from ml_switcheroo_types import (
     DType as IRDType,
 )
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
     Err,
     IdentifierKind,
     IdentifierParseError,
     Invalid,
-    LogicalGraph,
-    LogicalMesh,
-    LogicalNode,
     NonEmpty,
     Ok,
-    PartitionSpec,
     TensorSpec,
     Valid,
 )
@@ -30,12 +32,43 @@ import zero_torch as torch
 import zero_torch.nn.functional as F
 from zero_torch import nn
 from zero_torch._algebra import (
+    CANONICAL_AXIS_INDEX_EQ,
+    CANONICAL_AXIS_INDEX_HASH,
+    CANONICAL_AXIS_INDEX_ORD,
     COMPILER_TENSOR_VALUE_EQ,
+    DEVICE_EQ,
+    DEVICE_HASH,
+    DEVICE_ORD,
+    DEVICE_PRETTY,
+    DEVICE_STR_CODEC,
+    DTYPE_EQ,
+    DTYPE_HASH,
+    DTYPE_ORD,
+    DTYPE_STR_CODEC,
     FROZEN_LOGICAL_GRAPH_EQ,
     FROZEN_LOGICAL_GRAPH_HASH,
+    NON_NEGATIVE_FLOAT_EQ,
+    NON_NEGATIVE_FLOAT_HASH,
+    NON_NEGATIVE_FLOAT_ORD,
+    NON_NEGATIVE_INT_EQ,
+    NON_NEGATIVE_INT_HASH,
+    NON_NEGATIVE_INT_ORD,
+    POSITIVE_INT_EQ,
+    POSITIVE_INT_HASH,
+    POSITIVE_INT_ORD,
     RUNTIME_CONFIG_EQ,
     RUNTIME_CONFIG_PRETTY,
+    SEED_U32_EQ,
+    SEED_U32_HASH,
+    SEED_U32_ORD,
     TENSOR_COTANGENT_MONOID,
+    UNIT_INTERVAL_FLOAT_EQ,
+    UNIT_INTERVAL_FLOAT_HASH,
+    UNIT_INTERVAL_FLOAT_ORD,
+    VALIDATED_SHAPE_EQ,
+    VALIDATED_SHAPE_HASH,
+    VALIDATED_SHAPE_MONOID,
+    VALIDATED_SHAPE_ORD,
     ZERO_TORCH_DEVICE_CODEC,
     ZERO_TORCH_DIALECT_CONTRACT,
     ZERO_TORCH_DTYPE_CODEC,
@@ -47,15 +80,23 @@ from zero_torch._algebra import (
     AutogradGraphFault,
     BatchZeroTorchFault,
     CompilerUpstreamDomainFault,
+    ConvKernelLayout,
+    Device,
     DeviceSpecFault,
+    DeviceType,
     DimensionBoundsFault,
     DistributedCollectiveFault,
+    DType,
     DTypePromotionFault,
     GeneratorSeedFault,
     IrUpstreamDomainFault,
+    LogicalMesh,
+    PartitionSpec,
     RuntimeConfigRecord,
     ShapeBroadcastFault,
+    SpatialLayout,
     StateDictKeyFault,
+    StateParadigm,
     TorchDeviceSpec,
     TorchGeneratorSeed,
     ZeroTorchDomainError,
@@ -70,14 +111,22 @@ from zero_torch._algebra import (
     functionalize_torch_module,
     get_runtime_config,
     optimize_proven_torch_graph,
+    parse_canonical_axis,
     parse_device_spec,
+    parse_dtype_result,
+    parse_non_negative_float,
+    parse_non_negative_int,
     parse_parameter_path,
+    parse_positive_int,
+    parse_seed_u32,
+    parse_unit_interval_float,
     prove_torch_graph_acyclic,
     raise_torch_boundary,
     render_frozen_torch_ir,
     reset_runtime_config,
     to_torch_exception,
     upgrade_torch_graph_schema,
+    validate_concrete_shape,
     validate_dim_index,
     validate_tensor_shape,
     verify_zero_torch_dialect_contract,
@@ -90,6 +139,8 @@ from zero_torch._algebra import (
     with_num_threads,
     with_rng_seed,
 )
+from zero_torch._types import parse_torch_dtype, promote_torch_dtypes
+from zero_torch.distributed import CollectiveConfig
 from zero_torch.tensor import Tensor
 
 
@@ -208,11 +259,60 @@ def test_algebraic_identifiers_and_smart_constructors() -> None:
 
     assert parse_device_spec("CPU") == Ok(("cpu", 0))
     assert parse_device_spec(" cuda:2 ") == Ok(("cuda", 2))
+    assert parse_device_spec("rocm:1") == Ok(("rocm", 1))
+    assert parse_device_spec("meta") == Ok(("meta", 0))
+    assert parse_device_spec("xpu") == Ok(("xpu", 0))
     assert isinstance(parse_device_spec(""), Err)
+    assert isinstance(parse_device_spec("cuda:"), Err)
     assert isinstance(parse_device_spec("cuda:0:1"), Err)
     assert isinstance(parse_device_spec("fpga:0"), Err)
     assert isinstance(parse_device_spec("cuda:abc"), Err)
     assert isinstance(parse_device_spec("cuda:-1"), Err)
+
+    pos_ok = parse_positive_int(4)
+    assert isinstance(pos_ok, Ok) and POSITIVE_INT_EQ.eq(pos_ok.value, pos_ok.value)
+    assert POSITIVE_INT_ORD.le(pos_ok.value, pos_ok.value)
+    assert isinstance(POSITIVE_INT_HASH.hash_value(pos_ok.value), int)
+
+    nn_ok = parse_non_negative_int(0)
+    assert isinstance(nn_ok, Ok) and NON_NEGATIVE_INT_EQ.eq(nn_ok.value, nn_ok.value)
+    assert NON_NEGATIVE_INT_ORD.le(nn_ok.value, nn_ok.value)
+    assert isinstance(NON_NEGATIVE_INT_HASH.hash_value(nn_ok.value), int)
+
+    ax_ok = parse_canonical_axis(-1, 4)
+    assert isinstance(ax_ok, Ok) and CANONICAL_AXIS_INDEX_EQ.eq(
+        ax_ok.value, ax_ok.value
+    )
+    assert CANONICAL_AXIS_INDEX_ORD.le(ax_ok.value, ax_ok.value)
+    assert isinstance(CANONICAL_AXIS_INDEX_HASH.hash_value(ax_ok.value), int)
+
+    sh_a = validate_concrete_shape((2, 3))
+    sh_b = validate_concrete_shape((4,))
+    assert isinstance(sh_a, Valid) and isinstance(sh_b, Valid)
+    sh_comb = VALIDATED_SHAPE_MONOID.combine(sh_a.value, sh_b.value)
+    assert tuple(sh_comb) == (2, 3, 4)
+    assert VALIDATED_SHAPE_EQ.eq(sh_comb, sh_comb)
+    assert VALIDATED_SHAPE_ORD.lt(sh_a.value, sh_comb)
+    assert isinstance(VALIDATED_SHAPE_HASH.hash_value(sh_comb), int)
+
+    nnf_ok = parse_non_negative_float(0.5)
+    assert isinstance(nnf_ok, Ok) and NON_NEGATIVE_FLOAT_EQ.eq(
+        nnf_ok.value, nnf_ok.value
+    )
+    assert NON_NEGATIVE_FLOAT_ORD.le(nnf_ok.value, nnf_ok.value)
+    assert isinstance(NON_NEGATIVE_FLOAT_HASH.hash_value(nnf_ok.value), int)
+
+    uif_ok = parse_unit_interval_float(0.25)
+    assert isinstance(uif_ok, Ok) and UNIT_INTERVAL_FLOAT_EQ.eq(
+        uif_ok.value, uif_ok.value
+    )
+    assert UNIT_INTERVAL_FLOAT_ORD.le(uif_ok.value, uif_ok.value)
+    assert isinstance(UNIT_INTERVAL_FLOAT_HASH.hash_value(uif_ok.value), int)
+
+    seed_ok = parse_seed_u32(42)
+    assert isinstance(seed_ok, Ok) and SEED_U32_EQ.eq(seed_ok.value, seed_ok.value)
+    assert SEED_U32_ORD.le(seed_ok.value, seed_ok.value)
+    assert isinstance(SEED_U32_HASH.hash_value(seed_ok.value), int)
 
 
 def test_runtime_config_record_and_endo_transitions() -> None:
@@ -246,6 +346,21 @@ def test_runtime_config_record_and_endo_transitions() -> None:
 
     reset_runtime_config()
     assert get_runtime_config().default_device == "cpu"
+    apply_runtime_endo(with_default_device(DeviceType.META))
+    assert get_runtime_config().default_device == "meta"
+    apply_runtime_endo(with_default_device(Device(device_type=DeviceType.XPU, index=1)))
+    assert get_runtime_config().default_device == "xpu:1"
+    apply_runtime_endo(with_default_device("CPU"))
+    assert get_runtime_config().default_device == "cpu"
+    apply_runtime_endo(with_default_device("custom_dev"))
+    assert get_runtime_config().default_device == "custom_dev"
+    apply_runtime_endo(with_default_device("   "))
+    assert get_runtime_config().default_device == "cpu"
+    apply_runtime_endo(with_default_dtype("torch.bfloat16"))
+    assert get_runtime_config().default_dtype == DType.bfloat16
+    apply_runtime_endo(with_default_dtype("unknown_dtype_xyz"))
+    assert get_runtime_config().default_dtype == DType.float32
+    reset_runtime_config()
 
 
 def test_frontend_dialect_contract_laws_and_error_branches() -> None:
@@ -271,11 +386,20 @@ def test_frontend_dialect_contract_laws_and_error_branches() -> None:
     assert ZERO_TORCH_DEVICE_CODEC.encode(TorchDeviceSpec("mps", 1)) == CompilerDevice(
         "mps", 1
     )
+    assert ZERO_TORCH_DEVICE_CODEC.encode(
+        TorchDeviceSpec("custom_hw", 0)
+    ) == CompilerDevice("custom_hw", 0)
+    assert TorchDeviceSpec("meta", 0).to_tier0_device() == Ok(
+        Device(device_type=DeviceType.META, index=0)
+    )
+    assert isinstance(TorchDeviceSpec("unknown_hw", 0).to_tier0_device(), Err)
     assert ZERO_TORCH_DEVICE_CODEC.decode(CompilerDevice("CUDA", 0)) == Ok(
         TorchDeviceSpec("cuda", 0)
     )
     assert isinstance(ZERO_TORCH_DEVICE_CODEC.decode(CompilerDevice("  ", 0)), Err)
-    assert isinstance(ZERO_TORCH_DEVICE_CODEC.decode(CompilerDevice("cpu", -1)), Err)
+    assert isinstance(
+        ZERO_TORCH_DEVICE_CODEC.decode(CompilerDevice("unknown_hw", 0)), Err
+    )
 
     gen = TorchGeneratorSeed(seed=7, offset=0)
     split_ok = ZERO_TORCH_RNG_WITNESS.split_key(gen, 3)
@@ -519,3 +643,405 @@ def test_pytorch_2_15_new_endpoints_and_gather_axis_compat() -> None:
         assert traced_complex.shape == ()
     finally:
         _tracer.stop_tracing()
+
+
+def test_tier0_device_and_dtype_surface_ergonomics() -> None:
+    """Covers `torch.device`, `torch.dtype`, `parse_torch_dtype`, `promote_torch_dtypes`, `promote_types`, `result_type`, and Tier-0 layout/device/dtype witnesses."""
+    assert SpatialLayout.NCHW.value == "NCHW"
+    assert ConvKernelLayout.OIHW.value == "OIHW"
+    assert StateParadigm.STATEFUL_OOP.value == "stateful_oop"
+    assert torch.dtype is DType
+
+    d_cpu = torch.device("cpu")
+    assert d_cpu.type == "cpu" and d_cpu.index is None
+    assert str(d_cpu) == "cpu" and repr(d_cpu) == "device(type='cpu')"
+    assert d_cpu == "cpu"
+    assert d_cpu == DeviceType.CPU
+    assert d_cpu == d_cpu.to_tier0_device()
+    assert (d_cpu == 123) is False
+
+    d_cuda = torch.device("cuda:0")
+    d_cuda_pair = torch.device("cuda", 0)
+    assert d_cuda == d_cuda_pair
+    assert hash(d_cuda) == hash(d_cuda_pair)
+    assert d_cuda.index == 0
+    assert str(d_cuda) == "cuda:0"
+    assert repr(d_cuda) == "device(type='cuda', index=0)"
+    assert d_cuda.to_wire_str() == "cuda:0"
+    assert torch.device.from_wire_str("cuda:0") == d_cuda
+
+    for name in ("mps", "meta", "xpu", "rocm"):
+        dev_n = torch.device(name)
+        assert dev_n.type == name and str(dev_n) == name
+        assert DEVICE_STR_CODEC.decode(dev_n.to_wire_str()) == Ok(
+            dev_n.to_tier0_device()
+        )
+
+    d_copy = torch.device(d_cpu)
+    assert d_copy == d_cpu
+    d_copy_idx = torch.device(d_cpu, 2)
+    assert d_copy_idx.index == 2
+    d_enum = torch.device(DeviceType.MPS, 1)
+    assert str(d_enum) == "mps:1"
+    d_from_tier0 = torch.device(Device(device_type=DeviceType.XPU, index=0), 3)
+    assert str(d_from_tier0) == "xpu:3"
+    assert DEVICE_EQ.eq(d_cuda.to_tier0_device(), d_cuda_pair.to_tier0_device())
+    assert DEVICE_ORD.lt(d_cpu.to_tier0_device(), d_from_tier0.to_tier0_device())
+    assert DEVICE_PRETTY.render(d_cuda.to_tier0_device()) == "cuda:0"
+    assert isinstance(DEVICE_HASH.hash_value(d_cuda.to_tier0_device()), int)
+
+    with pytest.raises(RuntimeError):
+        torch.device("cpu", -1)
+    with pytest.raises(RuntimeError):
+        torch.device("cpu", True)
+    with pytest.raises(RuntimeError):
+        torch.device("cuda:0", 1)
+    with pytest.raises(RuntimeError):
+        torch.device("cuda:")
+    with pytest.raises(RuntimeError):
+        torch.device("unknown_accel_xyz")
+    with pytest.raises(RuntimeError):
+        torch.device(CompilerDevice("unknown_accel_xyz", 0))
+    with pytest.raises(RuntimeError):
+        torch.device.from_wire_str("unknown_accel_xyz:0")
+
+    # DType parsing, codecs, witnesses, and promotion rules
+    assert parse_torch_dtype(None) is None
+    assert parse_torch_dtype(DType.bfloat16) == DType.bfloat16
+    assert parse_torch_dtype("torch.half") == DType.float16
+    assert parse_torch_dtype("torch.long") == DType.int64
+    assert parse_torch_dtype("float8_e4m3fn") == DType.float8_e4m3fn
+    assert parse_dtype_result("bfloat16") == Ok(DType.bfloat16)
+    assert DTYPE_STR_CODEC.decode(DTYPE_STR_CODEC.encode(DType.float8_e4m3fn)) == Ok(
+        DType.float8_e4m3fn
+    )
+    assert DTYPE_EQ.eq(torch.float32, DType.float32)
+    assert isinstance(DTYPE_HASH.hash_value(torch.bfloat16), int)
+    assert DTYPE_ORD.le(torch.float32, torch.float32)
+    with pytest.raises(TypeError):
+        parse_torch_dtype("totally_invalid_dtype_xyz")
+
+    assert promote_torch_dtypes(DType.float32, DType.float32) == DType.float32
+    assert promote_torch_dtypes(DType.bool, DType.int32) == DType.int32
+    assert promote_torch_dtypes(DType.int32, DType.bool) == DType.int32
+    assert promote_torch_dtypes(DType.float32, DType.complex64) == DType.complex64
+    assert promote_torch_dtypes(DType.float64, DType.complex64) == DType.complex128
+    assert promote_torch_dtypes(DType.float16, DType.bfloat16) == DType.float32
+    assert promote_torch_dtypes(DType.float8_e4m3fn, DType.float8_e5m2) == DType.float32
+    assert promote_torch_dtypes(DType.float16, DType.float64) == DType.float64
+    assert promote_torch_dtypes(DType.float32, DType.int64) == DType.float32
+    assert promote_torch_dtypes(DType.int64, DType.float16) == DType.float16
+    assert promote_torch_dtypes(DType.int16, DType.int32) == DType.int32
+    assert promote_torch_dtypes(DType.uint8, DType.int16) == DType.int16
+    assert promote_torch_dtypes(DType.uint8, DType.int8) == DType.int16
+    assert promote_torch_dtypes(DType.string, DType.object_) in (
+        DType.string,
+        DType.object_,
+    )
+
+    with EagerMode():
+        assert torch.promote_types(torch.int32, torch.float64) == torch.float64
+        assert torch.promote_types("int16", "uint16") == torch.int32
+        assert torch.promote_types("bad_dt", torch.int8) == torch.float32
+        assert (
+            torch.result_type(torch.tensor([1], dtype=torch.int32), 2.0)
+            == torch.float32
+        )
+        assert torch.result_type(True, 3) == torch.int64
+        assert torch.result_type(1.0, 1 + 2j) == torch.complex64
+
+
+def test_pytorch_2_16_new_apis_and_parameters() -> None:
+    """Covers all 22 new/updated PyTorch 2.16.0 APIs and 4 new ATen normalization kernels with 100% branch coverage."""
+    with EagerMode():
+        # 1. clamp_max(..., out=...) and clamp_min(..., out=...)
+        src = torch.tensor([-2.0, 0.5, 3.0])
+        assert torch.clamp_max(src, 1.0).tolist() == [-2.0, 0.5, 1.0]
+        assert torch.clamp_min(src, 0.0).tolist() == [0.0, 0.5, 3.0]
+        out_max = torch.zeros((3,))
+        out_min = torch.zeros((3,))
+        assert torch.clamp_max(src, 1.0, out=out_max) is out_max
+        assert out_max.tolist() == [-2.0, 0.5, 1.0]
+        assert torch.clamp_min(src, 0.0, out=out_min) is out_min
+        assert out_min.tolist() == [0.0, 0.5, 3.0]
+
+        # 2. All 14 torch.distributed collectives accepting `config=...`
+        cfg = CollectiveConfig(timeout=timedelta(seconds=5), algorithm="ring")
+        t_in = torch.tensor([1.0, 2.0])
+        t_out = torch.zeros((2,))
+        t_list = [torch.zeros((2,))]
+        t_nested = [[torch.zeros((2,))]]
+
+        assert torch.distributed.broadcast(t_in, config=cfg) is None
+        assert torch.distributed.all_reduce(t_in.clone(), config=cfg) is None
+        assert (
+            torch.distributed.all_reduce_coalesced([t_in.clone()], config=cfg) is None
+        )
+        assert torch.distributed.reduce(t_in.clone(), config=cfg) is None
+        assert torch.distributed.all_gather(t_list, t_in, config=cfg) is None
+        assert torch.distributed.all_gather_into_tensor(t_out, t_in, config=cfg) is None
+        assert torch.distributed.all_gather_single(t_out, t_in, config=cfg) is None
+        assert (
+            torch.distributed.all_gather_coalesced(t_nested, [t_in], config=cfg) is None
+        )
+        assert (
+            torch.distributed.gather_into_tensor(t_in, gather_tensor=t_out, config=cfg)
+            is None
+        )
+        assert (
+            torch.distributed.gather_single(t_in, gather_tensor=t_out, config=cfg)
+            is None
+        )
+        assert torch.distributed.reduce_scatter(t_out, [t_in], config=cfg) is None
+        assert torch.distributed.reduce_scatter_tensor(t_out, t_in, config=cfg) is None
+        assert torch.distributed.reduce_scatter_single(t_out, t_in, config=cfg) is None
+        assert torch.distributed.all_to_all_single(t_out, t_in, config=cfg) is None
+
+        bad_cfg = CollectiveConfig(timeout=timedelta(seconds=-1))
+        with pytest.raises(ValueError):
+            torch.distributed.all_reduce(t_in.clone(), config=bad_cfg)
+
+        # 3. disallow_implicit_grad_accumulation across Tensor.backward, autograd.backward, and autograd.grad
+        x_ok = torch.tensor([3.0], requires_grad=True)
+        y_ok = x_ok * 2.0
+        y_ok.backward(disallow_implicit_grad_accumulation=True)
+        assert x_ok.grad is not None and x_ok.grad.tolist() == [2.0]
+
+        # Existing leaf .grad raises when disallow_implicit_grad_accumulation=True
+        y_ok2 = x_ok * 3.0
+        with pytest.raises(RuntimeError):
+            y_ok2.backward(disallow_implicit_grad_accumulation=True)
+
+        # Direct leaf passed to backward when leaf.grad already set
+        leaf_direct = torch.tensor([1.0], requires_grad=True)
+        leaf_direct.grad = torch.tensor([1.0])
+        with pytest.raises(RuntimeError):
+            torch.autograd.backward(
+                leaf_direct, disallow_implicit_grad_accumulation=True
+            )
+
+        # Duplicate tensor in root `tensors` sequence
+        dup_leaf = torch.tensor([2.0], requires_grad=True)
+        with pytest.raises(RuntimeError):
+            torch.autograd.backward(
+                [dup_leaf, dup_leaf], disallow_implicit_grad_accumulation=True
+            )
+
+        # Multiple forward uses of leaf tensor (`y = x + x`)
+        x_dup = torch.tensor([2.0], requires_grad=True)
+        y_dup = x_dup + x_dup
+        with pytest.raises(RuntimeError):
+            y_dup.backward(disallow_implicit_grad_accumulation=True)
+
+        # Multiple forward uses of intermediate node (`h = x * 2; z = h + h`)
+        x_mid = torch.tensor([2.0], requires_grad=True)
+        h_mid = x_mid * 2.0
+        z_mid = h_mid + h_mid
+        with pytest.raises(RuntimeError):
+            torch.autograd.backward(z_mid, disallow_implicit_grad_accumulation=True)
+
+        # Retained intermediate .grad already populated
+        x_ret = torch.tensor([2.0], requires_grad=True)
+        h_ret = x_ret * 2.0
+        h_ret.retain_grad()
+        h_ret.grad = torch.tensor([1.0])
+        z_ret = h_ret * 3.0
+        with pytest.raises(RuntimeError):
+            z_ret.backward(disallow_implicit_grad_accumulation=True)
+
+        # autograd.grad with disallow_implicit_grad_accumulation=True (restores pre-existing .grad on error)
+        x_g = torch.tensor([4.0], requires_grad=True)
+        prior_grad = torch.tensor([9.0])
+        x_g.grad = prior_grad
+        g_single = torch.autograd.grad(
+            x_g * 5.0, x_g, disallow_implicit_grad_accumulation=True
+        )
+        assert g_single[0] is not None and g_single[0].tolist() == [5.0]
+        assert x_g.grad is prior_grad
+        with pytest.raises(RuntimeError):
+            torch.autograd.grad(
+                x_g + x_g, x_g, disallow_implicit_grad_accumulation=True
+            )
+        assert x_g.grad is prior_grad
+
+        # 4. torch.nn.functional.quantize_tensor and quantize_tensor_dual
+        x_q = torch.reshape(
+            torch.arange(0, 2 * 32 * 64, dtype=torch.float32) - 100.0, (2, 32, 64)
+        )
+        q_swz, s_swz = F.quantize_tensor(
+            x_q,
+            dim=(1, 2),
+            scaling_type=F.ScalingType.BlockWise1x32,
+            qdata_dtype=torch.float8_e4m3fn,
+            scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+            swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        )
+        assert q_swz.shape == (2, 32, 64) and q_swz.dtype == torch.float8_e4m3fn
+        assert s_swz.shape == (2, 1, 512) and s_swz.dtype == torch.uint8
+
+        q_plain, s_plain = F.quantize_tensor(
+            x_q[0],
+            dim=(0, 1),
+            scaling_type=F.ScalingType.BlockWise1x32,
+            qdata_dtype=torch.float8_e4m3fn,
+            scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+            swizzle_type=F.SwizzleType.NO_SWIZZLE,
+        )
+        assert q_plain.shape == (32, 64) and s_plain.shape == (32, 2)
+
+        q_sq, s_sq = F.quantize_tensor(
+            x_q[0],
+            dim=(-2, -1),
+            scaling_type=F.ScalingType.BlockWise1x32,
+            qdata_dtype=None,
+            scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+            swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+            scaling_type_use_square_block_size=True,
+        )
+        assert q_sq.shape == (32, 64) and s_sq.shape == (1, 512)
+
+        # All-zero and NaN/Inf blocks
+        special_rows = [[0.0] * 32, [float("nan")] + [1.0] * 31]
+        x_spec = torch.tensor(special_rows, dtype=torch.float32)
+        q_spec, s_spec = F.quantize_tensor(
+            x_spec,
+            dim=(0, 1),
+            scaling_type=F.ScalingType.BlockWise1x32,
+            qdata_dtype=torch.float8_e4m3fn,
+            scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+            swizzle_type=F.SwizzleType.NO_SWIZZLE,
+        )
+        assert s_spec.tolist() == [[0], [255]]
+        assert q_spec[0].tolist() == [0.0] * 32
+
+        # Dual quantization along dim and dim[::-1]
+        x_dual = torch.ones((64, 32), dtype=torch.float32) * 2.0
+        qd0, sc0, qd1, sc1 = F.quantize_tensor_dual(
+            x_dual,
+            dim=(-2, -1),
+            scaling_type=F.ScalingType.BlockWise1x32,
+            qdata_dtype=torch.float8_e4m3fn,
+            scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+            swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        )
+        assert qd0.shape == (64, 32) and sc0.shape == (1, 512)
+        assert qd1.shape == (64, 32) and sc1.shape == (512, 1)
+
+        # Validation error branches for quantize_tensor and quantize_tensor_dual
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                torch.ones((32,)),
+                dim=(0, 0),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+            )
+        with pytest.raises(IndexError):
+            F.quantize_tensor(
+                x_dual,
+                dim=(0, 5),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                x_dual,
+                dim=(0, 0),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                x_dual,
+                dim=(0, 1),
+                scaling_type="BAD_SCALING",
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                x_dual,
+                dim=(0, 1),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm="BAD_ALGO",
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                x_dual,
+                dim=(0, 1),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type="BAD_SWIZZLE",
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                x_dual,
+                dim=(0, 1),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+                scaling_type_use_square_block_size=True,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                torch.ones((32, 16)),
+                dim=(0, 1),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.NO_SWIZZLE,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor(
+                torch.ones((16, 32)),
+                dim=(0, 1),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+                scaling_type_use_square_block_size=True,
+            )
+        with pytest.raises(ValueError):
+            F.quantize_tensor_dual(
+                x_dual,
+                dim=(0, 1),
+                scaling_type=F.ScalingType.BlockWise1x32,
+                qdata_dtype=torch.float8_e4m3fn,
+                scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+                swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+                scaling_type_use_square_block_size=True,
+            )
+
+        # 5. torch.ops.aten.{softshrink_backward, batch_norm, group_norm, layer_norm, rms_norm}
+        g_in = torch.tensor([10.0, 20.0, 30.0])
+        s_in = torch.tensor([-1.0, 0.2, 0.8])
+        sb_res = torch.ops.aten.softshrink_backward(g_in, s_in, 0.5)
+        assert sb_res.tolist() == [10.0, 0.0, 30.0]
+        sb_out = torch.zeros((3,))
+        assert (
+            torch.ops.aten.softshrink_backward(g_in, s_in, lambd=0.5, out=sb_out)
+            is sb_out
+        )
+        assert sb_out.tolist() == [10.0, 0.0, 30.0]
+        assert torch.ops.aten.softshrink_backward(g_in).shape == (3,)
+
+        bn_x = torch.ones((2, 4))
+        assert torch.ops.aten.batch_norm(bn_x).shape == (2, 4)
+        assert torch.ops.aten.batch_norm(torch.tensor([1.0])).shape == (1,)
+        assert torch.ops.aten.group_norm(bn_x, 2).shape == (2, 4)
+        assert torch.ops.aten.group_norm(bn_x).shape == (2, 4)
+        assert torch.ops.aten.layer_norm(bn_x, [4]).shape == (2, 4)
+        assert torch.ops.aten.layer_norm(bn_x).shape == (2, 4)
+        assert torch.ops.aten.rms_norm(bn_x, [4]).shape == (2, 4)
+        assert torch.ops.aten.rms_norm(bn_x, [4], None, 1e-5).shape == (2, 4)
+        assert torch.ops.aten.rms_norm(bn_x).shape == (2, 4)

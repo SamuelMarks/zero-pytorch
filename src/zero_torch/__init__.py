@@ -53,6 +53,8 @@ from zero_torch._types import (
     OpArg,
     Scalar,
     TensorLike,
+    TorchDevice,
+    parse_torch_dtype,
 )
 from zero_torch.tensor import (
     Tensor as Tensor,
@@ -84,11 +86,11 @@ from .sparse import sparse_coo_tensor as sparse_coo_tensor
 
 _ = (_TensorConfig, _linalg_decompositions)
 
-__version__: str = "2.15.0"
+__version__: str = "2.16.0"
 
 
 def _resolve_dtype(dtype: DTypeLike) -> DType | None:
-    """Resolve optional `DTypeLike` to a concrete compiler `DType`.
+    """Resolve optional `DTypeLike` to a concrete Tier-0 `DType`.
 
     Args:
         dtype: Optional `DType` enum or string name.
@@ -96,9 +98,7 @@ def _resolve_dtype(dtype: DTypeLike) -> DType | None:
     Returns:
         Resolved `DType` or `None`.
     """
-    return (
-        None if dtype is None else (dtype if isinstance(dtype, DType) else DType(dtype))
-    )
+    return parse_torch_dtype(dtype)
 
 
 def _coerce_dim(value: OpArg) -> int:
@@ -4106,8 +4106,34 @@ def tensor(
     return Tensor(data, requires_grad=requires_grad, dtype=dtype)
 
 
-float32 = DType.Float32
-int32 = DType.Int32
+device = TorchDevice
+dtype = DType
+float16 = DType.float16
+half = DType.float16
+float32 = DType.float32
+float64 = DType.float64
+double = DType.float64
+bfloat16 = DType.bfloat16
+float8_e4m3fn = DType.float8_e4m3fn
+float8_e4m3fnuz = DType.float8_e4m3fnuz
+float8_e5m2 = DType.float8_e5m2
+float8_e5m2fnuz = DType.float8_e5m2fnuz
+int8 = DType.int8
+int16 = DType.int16
+short = DType.int16
+int32 = DType.int32
+int64 = DType.int64
+long = DType.int64
+uint8 = DType.uint8
+uint16 = DType.uint16
+uint32 = DType.uint32
+uint64 = DType.uint64
+complex64 = DType.complex64
+cfloat = DType.complex64
+complex128 = DType.complex128
+cdouble = DType.complex128
+qint8 = DType.qint8
+quint8 = DType.quint8
 
 
 def logit(

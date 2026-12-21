@@ -1,18 +1,116 @@
-"""Numerical parity tests against reference PyTorch."""
+"""Numerical and Tier-0 algebraic witness parity tests against reference PyTorch."""
 
 from __future__ import annotations
 
-import torch as real_torch
+import pytest
 from ml_switcheroo_compiler.core.config import EagerMode
+from ml_switcheroo_types import (
+    DEVICE_EQ,
+    DEVICE_ORD,
+    DEVICE_STR_CODEC,
+    DTYPE_EQ,
+    DTYPE_ORD,
+    DTYPE_STR_CODEC,
+    VALIDATED_SHAPE_MONOID,
+    ConvKernelLayout,
+    Device,
+    DeviceType,
+    DType,
+    Ok,
+    SpatialLayout,
+    StateParadigm,
+    Valid,
+    parse_canonical_axis,
+    parse_non_negative_float,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    validate_concrete_shape,
+)
 
 import zero_torch
 from tests.conftest import assert_allclose
 from zero_torch import nn, optim
 from zero_torch.tensor import Tensor
 
+_HAS_REAL_TORCH = True
+try:
+    import torch as real_torch
+except ModuleNotFoundError:
+    _HAS_REAL_TORCH = False
+
+
+def test_tier0_algebraic_witnesses_and_torch_surface_parity() -> None:
+    """Verifies Tier-0 identifier, `torch.device`, `torch.dtype`, and PyTorch 2.16.0 algebraic parity."""
+    assert zero_torch.__version__ == "2.16.0"
+    assert zero_torch.dtype is DType
+    assert SpatialLayout.NCHW.value == "NCHW"
+    assert ConvKernelLayout.OIHW.value == "OIHW"
+    assert StateParadigm.STATEFUL_OOP.value == "stateful_oop"
+
+    # Tier-0 refined identifiers and monoid witnesses
+    assert parse_canonical_axis(-2, 4) == Ok(2)
+    assert parse_non_negative_float(-0.0) == Ok(0.0)
+    assert parse_unit_interval_float(0.5) == Ok(0.5)
+    assert parse_seed_u32(123456) == Ok(123456)
+
+    s1 = validate_concrete_shape((2, 4))
+    s2 = validate_concrete_shape((8, 16))
+    assert isinstance(s1, Valid) and isinstance(s2, Valid)
+    assert VALIDATED_SHAPE_MONOID.combine(s1.value, s2.value) == (2, 4, 8, 16)
+
+    # Tier-0 Device / torch.device round-trip parity
+    for spec, exp_type, exp_idx in (
+        ("cpu", "cpu", None),
+        ("cuda:0", "cuda", 0),
+        ("mps", "mps", None),
+        ("meta", "meta", None),
+        ("xpu:1", "xpu", 1),
+        ("rocm", "rocm", None),
+    ):
+        z_dev = zero_torch.device(spec)
+        assert z_dev.type == exp_type
+        assert z_dev.index == exp_idx
+        assert str(z_dev) == spec
+        wire = z_dev.to_wire_str()
+        assert DEVICE_STR_CODEC.decode(wire) == Ok(z_dev.to_tier0_device())
+        assert DEVICE_EQ.eq(z_dev.to_tier0_device(), z_dev.to_tier0_device())
+
+    assert DEVICE_ORD.lt(
+        Device(device_type=DeviceType.CPU, index=0),
+        Device(device_type=DeviceType.CUDA, index=0),
+    )
+
+    # Tier-0 DType / torch.dtype promotion & wire codec parity
+    for dt in (
+        zero_torch.float16,
+        zero_torch.bfloat16,
+        zero_torch.float32,
+        zero_torch.float64,
+        zero_torch.float8_e4m3fn,
+        zero_torch.int32,
+        zero_torch.int64,
+    ):
+        assert DTYPE_EQ.eq(dt, dt)
+        assert DTYPE_ORD.le(dt, dt)
+        assert DTYPE_STR_CODEC.decode(DTYPE_STR_CODEC.encode(dt)) == Ok(dt)
+
+    assert (
+        zero_torch.promote_types(zero_torch.float16, zero_torch.bfloat16)
+        == zero_torch.float32
+    )
+    assert (
+        zero_torch.promote_types(zero_torch.int16, zero_torch.float32)
+        == zero_torch.float32
+    )
+    if _HAS_REAL_TORCH:
+        assert str(zero_torch.device("cuda:0")) == str(real_torch.device("cuda:0"))
+        assert str(zero_torch.device("meta")) == str(real_torch.device("meta"))
+
 
 def test_core_math_parity() -> None:
     """Verifies numerical parity between `zero_torch` and `torch` across core math operations."""
+    if not _HAS_REAL_TORCH:
+        pytest.skip("Reference PyTorch is not installed in this environment")
     with EagerMode():
         arr_a = [[0.25, 0.5], [0.75, 1.25]]
         arr_b = [[1.0, 2.0], [3.0, 4.0]]
@@ -75,6 +173,8 @@ def test_core_math_parity() -> None:
 
 def test_fft_parity_with_torch() -> None:
     """Verifies numerical parity between `zero_torch.fft` and `torch.fft`."""
+    if not _HAS_REAL_TORCH:
+        pytest.skip("Reference PyTorch is not installed in this environment")
     with EagerMode():
         arr1d = [1.0, 2.0, 3.0, 4.0]
         t = Tensor(arr1d)
@@ -185,6 +285,8 @@ def test_fft_parity_with_torch() -> None:
 
 def test_optim_adam_parity_with_torch() -> None:
     """Verifies multi-step `optim.Adam` parity against `torch.optim.Adam`."""
+    if not _HAS_REAL_TORCH:
+        pytest.skip("Reference PyTorch is not installed in this environment")
     with EagerMode():
         zw = nn.Parameter(zero_torch.tensor([[1.5, -0.5], [0.25, 2.0]]))
         rw = real_torch.nn.Parameter(real_torch.tensor([[1.5, -0.5], [0.25, 2.0]]))
@@ -201,6 +303,8 @@ def test_optim_adam_parity_with_torch() -> None:
 
 def test_special_parity_with_torch() -> None:
     """Verifies `zero_torch.special` functions against `torch.special`."""
+    if not _HAS_REAL_TORCH:
+        pytest.skip("Reference PyTorch is not installed in this environment")
     with EagerMode():
         arr = [1.0, 2.0, 3.0]
         t = Tensor(arr)
@@ -297,6 +401,8 @@ def test_special_parity_with_torch() -> None:
 
 def test_unfold_fold_parity_with_torch() -> None:
     """Verifies `nn.Unfold` and `nn.Fold` against `torch.nn.Unfold` and `torch.nn.Fold`."""
+    if not _HAS_REAL_TORCH:
+        pytest.skip("Reference PyTorch is not installed in this environment")
     with EagerMode():
         x2d = zero_torch.ones((2, 4, 4, 4))
         rx2d = real_torch.ones((2, 4, 4, 4))
@@ -317,6 +423,8 @@ def test_unfold_fold_parity_with_torch() -> None:
 
 def test_training_step_parity_with_torch() -> None:
     """Verifies end-to-end forward + MSELoss + backward + optimizer.step() parity across SGD, Adam, AdamW, and RMSprop."""
+    if not _HAS_REAL_TORCH:
+        pytest.skip("Reference PyTorch is not installed in this environment")
     with EagerMode():
         w_init = [[0.5, -0.25], [1.0, 0.75]]
         b_init = [0.1, -0.2]

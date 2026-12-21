@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dynamic = ["version", "dependencies", "optional-dependencies"]
@@ -45,7 +46,7 @@ packages = ["src/zero_torch"]
 [tool.ruff]
 line-length = 88
 target-version = "py310"
-exclude = ["ml-switcheroo-ir", "ml-switcheroo-compiler"]
+exclude = ["ml-switcheroo-types", "ml-switcheroo-ir", "ml-switcheroo-compiler"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "SIM", "RUF"]
@@ -69,7 +70,7 @@ ignore-nested-functions = false
 ignore-nested-classes = false
 ignore-setters = false
 fail-under = 100
-exclude = ["setup.py", "docs", "build", "stubs", "ml-switcheroo-ir", "ml-switcheroo-compiler"]
+exclude = ["setup.py", "docs", "build", "stubs", "ml-switcheroo-types", "ml-switcheroo-ir", "ml-switcheroo-compiler"]
 verbose = 2
 quiet = false
 color = true
@@ -115,6 +116,7 @@ disable_error_code = ["override"]
 addopts = "-p ml_switcheroo_compiler"
 testpaths = ["tests"]
 norecursedirs = [
+    "ml-switcheroo-types",
     "ml-switcheroo-ir",
     "ml-switcheroo-compiler",
     "dist",

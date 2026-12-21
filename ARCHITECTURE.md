@@ -58,10 +58,13 @@ graph TD
     ZZ -.->|Tests| ZJ
 ```
 
-### 1. `ml-switcheroo-ir` (Tier 1 — `v0.0.9`)
+### 0. `ml-switcheroo-types` (Tier 0 — `v0.0.2`)
+The shared zero-JSON algebraic prelude. Defines refined `NewType` domain identifiers (`PositiveInt`, `NonNegativeInt`, `CanonicalAxisIndex`, `ValidatedShape`, `NonNegativeFloat`, `UnitIntervalFloat`, `SeedU32`), canonical `Device`/`DeviceType` and `DType` descriptors with `Eq`/`Ord`/`HashableWitness`/`Pretty`/`Codec` witnesses, `SpatialLayout`/`ConvKernelLayout`/`StateParadigm` dialect enums, and `LogicalMesh`/`PartitionSpec` sharding primitives.
+
+### 1. `ml-switcheroo-ir` (Tier 1 — `v0.0.12`)
 The universal, canonical dialect. Defines `LogicalNode`, `LogicalGraph`, `FrozenLogicalGraph`, covariant cumulative `ProvenGraph` phantom proofs, closed `IrDomainError` ADTs, and GHC Core-inspired typeclass witness dictionaries (`Eq`, `HashableWitness`, `Pretty`, `Semigroup`, `Monoid`, `Endo`, `Codec`, `Result`, `Validation`, `NonEmpty`).
 
-### 2. `ml-switcheroo-compiler` (Tier 2 — `v0.0.4`)
+### 2. `ml-switcheroo-compiler` (Tier 2 — `v0.0.7`)
 The computational heart. Implements:
 * **Algebraic Dialect Contracts (`FrontendDialectContract`, `CheckedIso`)**: Verifies round-trip isomorphism laws across tensors, dtypes, devices, PRNG state, and functionalized stateful OOP `nn.Module` instances (`SpatialLayout.NCHW`, `StateParadigm.STATEFUL_OOP`).
 * **TracerTape**: Uses context-isolated tracing state for concurrent, thread-safe AOT tracing.

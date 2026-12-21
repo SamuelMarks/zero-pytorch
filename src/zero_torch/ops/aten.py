@@ -9622,6 +9622,164 @@ def softshrink(*args: OpArg, **kwargs: OpArg) -> Tensor:
     return _dispatch_aten(*args, **kwargs)
 
 
+def softshrink_backward(*args: OpArg, **kwargs: OpArg) -> Tensor:
+    """Applies `torch.ops.aten.softshrink_backward`.
+
+    Computes `grad_output * 1(|self| > lambd)` when `(grad_output, self[, lambd])` are provided.
+
+    Args:
+        *args: Positional arguments (`grad_output`, `self`, optional `lambd=0.5`).
+        **kwargs: Keyword arguments (including optional `lambd` and `out`).
+
+    Returns:
+        Gradient `Tensor` with respect to `self`.
+    """
+    if len(args) >= 2 and isinstance(args[0], Tensor) and isinstance(args[1], Tensor):
+        grad_out = args[0]
+        self_t = args[1]
+        raw_lambd = args[2] if len(args) >= 3 else kwargs.get("lambd", 0.5)
+        lambd = (
+            float(raw_lambd)
+            if isinstance(raw_lambd, (int, float)) and not isinstance(raw_lambd, bool)
+            else 0.5
+        )
+        out_arg = kwargs.get("out")
+        res = zero_torch.where(
+            zero_torch.abs(self_t) > lambd,
+            grad_out,
+            zero_torch.zeros_like(grad_out),
+        )
+        if isinstance(out_arg, Tensor):
+            return out_arg.copy_(res)
+        return res
+    return _dispatch_aten(*args, **kwargs)
+
+
+def batch_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
+    """Applies `torch.ops.aten.batch_norm`.
+
+    Args:
+        *args: Positional arguments (`input`, `weight`, `bias`, `running_mean`, `running_var`, `training`, `momentum`, `eps`, `cudnn_enabled`).
+        **kwargs: Keyword arguments.
+
+    Returns:
+        Batch-normalized `Tensor`.
+    """
+    if args and isinstance(args[0], Tensor) and len(args[0].shape) >= 2:
+        inp = args[0]
+        weight_raw = args[1] if len(args) >= 2 else kwargs.get("weight")
+        bias_raw = args[2] if len(args) >= 3 else kwargs.get("bias")
+        rm_raw = args[3] if len(args) >= 4 else kwargs.get("running_mean")
+        rv_raw = args[4] if len(args) >= 5 else kwargs.get("running_var")
+        tr_raw = args[5] if len(args) >= 6 else kwargs.get("training", False)
+        mom_raw = args[6] if len(args) >= 7 else kwargs.get("momentum", 0.1)
+        eps_raw = args[7] if len(args) >= 8 else kwargs.get("eps", 1e-5)
+        return zero_torch.nn.functional.batch_norm(
+            inp,
+            running_mean=rm_raw if isinstance(rm_raw, Tensor) else None,
+            running_var=rv_raw if isinstance(rv_raw, Tensor) else None,
+            weight=weight_raw if isinstance(weight_raw, Tensor) else None,
+            bias=bias_raw if isinstance(bias_raw, Tensor) else None,
+            training=bool(tr_raw),
+            momentum=float(mom_raw) if isinstance(mom_raw, (int, float)) else 0.1,
+            eps=float(eps_raw) if isinstance(eps_raw, (int, float)) else 1e-5,
+        )
+    return _dispatch_aten(*args, **kwargs)
+
+
+def group_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
+    """Applies `torch.ops.aten.group_norm`.
+
+    Args:
+        *args: Positional arguments (`input`, `num_groups`, `weight`, `bias`, `eps`, `cudnn_enabled`).
+        **kwargs: Keyword arguments.
+
+    Returns:
+        Group-normalized `Tensor`.
+    """
+    if (
+        len(args) >= 2
+        and isinstance(args[0], Tensor)
+        and isinstance(args[1], int)
+        and not isinstance(args[1], bool)
+    ):
+        weight_raw = args[2] if len(args) >= 3 else kwargs.get("weight")
+        bias_raw = args[3] if len(args) >= 4 else kwargs.get("bias")
+        eps_raw = args[4] if len(args) >= 5 else kwargs.get("eps", 1e-5)
+        return zero_torch.nn.functional.group_norm(
+            args[0],
+            args[1],
+            weight=weight_raw if isinstance(weight_raw, Tensor) else None,
+            bias=bias_raw if isinstance(bias_raw, Tensor) else None,
+            eps=float(eps_raw) if isinstance(eps_raw, (int, float)) else 1e-5,
+        )
+    return _dispatch_aten(*args, **kwargs)
+
+
+def layer_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
+    """Applies `torch.ops.aten.layer_norm`.
+
+    Args:
+        *args: Positional arguments (`input`, `normalized_shape`, `weight`, `bias`, `eps`, `cudnn_enable`).
+        **kwargs: Keyword arguments.
+
+    Returns:
+        Layer-normalized `Tensor`.
+    """
+    if (
+        len(args) >= 2
+        and isinstance(args[0], Tensor)
+        and isinstance(args[1], (list, tuple))
+    ):
+        norm_shape = [
+            int(d) for d in args[1] if isinstance(d, int) and not isinstance(d, bool)
+        ]
+        weight_raw = args[2] if len(args) >= 3 else kwargs.get("weight")
+        bias_raw = args[3] if len(args) >= 4 else kwargs.get("bias")
+        eps_raw = args[4] if len(args) >= 5 else kwargs.get("eps", 1e-5)
+        return zero_torch.nn.functional.layer_norm(
+            args[0],
+            norm_shape,
+            weight=weight_raw if isinstance(weight_raw, Tensor) else None,
+            bias=bias_raw if isinstance(bias_raw, Tensor) else None,
+            eps=float(eps_raw) if isinstance(eps_raw, (int, float)) else 1e-5,
+        )
+    return _dispatch_aten(*args, **kwargs)
+
+
+def rms_norm(*args: OpArg, **kwargs: OpArg) -> Tensor:
+    """Applies `torch.ops.aten.rms_norm`.
+
+    Args:
+        *args: Positional arguments (`input`, `normalized_shape`, `weight`, `eps`).
+        **kwargs: Keyword arguments.
+
+    Returns:
+        RMS-normalized `Tensor`.
+    """
+    if (
+        len(args) >= 2
+        and isinstance(args[0], Tensor)
+        and isinstance(args[1], (list, tuple))
+    ):
+        norm_shape = [
+            int(d) for d in args[1] if isinstance(d, int) and not isinstance(d, bool)
+        ]
+        weight_raw = args[2] if len(args) >= 3 else kwargs.get("weight")
+        eps_raw = args[3] if len(args) >= 4 else kwargs.get("eps")
+        return zero_torch.nn.functional.rms_norm(
+            args[0],
+            norm_shape,
+            weight=weight_raw if isinstance(weight_raw, Tensor) else None,
+            eps=(
+                float(eps_raw)
+                if isinstance(eps_raw, (int, float)) and not isinstance(eps_raw, bool)
+                else None
+            ),
+        )
+    return _dispatch_aten(*args, **kwargs)
+
+
 def sort(*args: OpArg, **kwargs: OpArg) -> Tensor:
     """Applies `torch.ops.aten.sort`.
 
@@ -12030,6 +12188,7 @@ __all__ = [
     "baddbmm",
     "baddbmm_",
     "bartlett_window",
+    "batch_norm",
     "batch_norm_backward",
     "bernoulli",
     "bernoulli_",
@@ -12255,6 +12414,7 @@ __all__ = [
     "grid_sampler_2d_backward",
     "grid_sampler_3d",
     "grid_sampler_3d_backward",
+    "group_norm",
     "gru",
     "gt",
     "gt_",
@@ -12338,6 +12498,7 @@ __all__ = [
     "kaiser_window",
     "kron",
     "kthvalue",
+    "layer_norm",
     "lcm",
     "lcm_",
     "ldexp",
@@ -12618,6 +12779,7 @@ __all__ = [
     "resolve_neg",
     "result_type",
     "retain_grad",
+    "rms_norm",
     "rnn_relu",
     "rnn_tanh",
     "roll",
@@ -12682,6 +12844,7 @@ __all__ = [
     "softplus",
     "softplus_backward",
     "softshrink",
+    "softshrink_backward",
     "sort",
     "sparse_compressed_tensor",
     "sparse_dim",

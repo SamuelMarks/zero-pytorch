@@ -1,4 +1,4 @@
-"""ml-switcheroo-compiler v0.0.6 FrontendDialectContract, CheckedIso, LayoutSpec, and Archive Hydration for zero-pytorch."""
+"""ml-switcheroo-compiler v0.0.7 FrontendDialectContract, Tier-0 Device/DType Codecs, LayoutSpec, and Archive Hydration for zero-pytorch."""
 
 from __future__ import annotations
 
@@ -11,17 +11,12 @@ from typing import TYPE_CHECKING, TypeVar, Union
 from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
-    ConvKernelLayout,
     DialectEqualityWitnesses,
     DialectLawSamples,
     FrontendDialectContract,
     FunctionalizedModule,
     RNGDisciplineWitness,
-    SpatialLayout,
-    StateParadigm,
     TensorTree,
-    dialect_default_conv_kernel_layout,
-    dialect_default_spatial_layout,
     permute_4d_conv_kernel,
     permute_flattened_spatial_linear_weight,
     verify_frontend_dialect_laws,
@@ -36,16 +31,41 @@ from ml_switcheroo_compiler.core.errors import (
 from ml_switcheroo_compiler.core.tensor import Tensor as SwitcherooTensor
 from ml_switcheroo_compiler.ops.dispatcher import dispatch_op
 from ml_switcheroo_compiler.verification import build_float_tensor
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    DTYPE_EQ,
+    DTYPE_HASH,
+    DTYPE_ORD,
+    DTYPE_STR_CODEC,
     Codec,
     CodecError,
+    ConvKernelLayout,
+    DType,
     Eq,
     Err,
+    LogicalMesh,
     NonEmpty,
     Ok,
+    PartitionSpec,
     Result,
+    SpatialLayout,
+    StateParadigm,
     Validation,
+    dialect_default_conv_kernel_layout,
+    dialect_default_spatial_layout,
     is_non_bool_int,
+    parse_dtype_result,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_EQ,
+    DEVICE_HASH,
+    DEVICE_ORD,
+    DEVICE_PRETTY,
+    DEVICE_STR_CODEC,
+    Device,
+    DeviceType,
+)
+from ml_switcheroo_types.device import (
+    parse_device_spec as parse_tier0_device_spec,
 )
 
 from zero_torch._types import Scalar, _require_not_none
@@ -68,36 +88,50 @@ _ModuleOutputTree: TypeAlias = Union[
     None,
 ]
 
-_CANONICAL_TORCH_DTYPE_MAP: dict[str, CompilerDType] = {
-    "float64": CompilerDType.float64,
-    "float32": CompilerDType.float32,
-    "float16": CompilerDType.float16,
-    "bfloat16": CompilerDType.bfloat16,
-    "complex64": CompilerDType.complex64,
-    "complex128": CompilerDType.complex128,
-    "int64": CompilerDType.int64,
-    "int32": CompilerDType.int32,
-    "int16": CompilerDType.int16,
-    "int8": CompilerDType.int8,
-    "uint64": CompilerDType.uint64,
-    "uint32": CompilerDType.uint32,
-    "uint16": CompilerDType.uint16,
-    "uint8": CompilerDType.uint8,
-    "bool": CompilerDType.bool,
-}
+_SUPPORTED_TORCH_DTYPES: frozenset[DType] = frozenset(
+    {
+        DType.float64,
+        DType.float32,
+        DType.float16,
+        DType.bfloat16,
+        DType.float8_e4m3fn,
+        DType.float8_e4m3fnuz,
+        DType.float8_e5m2,
+        DType.float8_e5m2fnuz,
+        DType.complex64,
+        DType.complex128,
+        DType.int64,
+        DType.int32,
+        DType.int16,
+        DType.int8,
+        DType.uint64,
+        DType.uint32,
+        DType.uint16,
+        DType.uint8,
+        DType.bool,
+    }
+)
 
 
 @dataclass(frozen=True)
 class TorchDeviceSpec:
-    """Immutable PyTorch frontend device witness (`type`, `index`).
+    """Immutable PyTorch frontend device witness (`type`, `index`) backed by Tier-0 `ml_switcheroo_types.device.Device`.
 
     Attributes:
-        type: Canonical lowercase device family (`"cpu"`, `"cuda"`, `"mps"`, `"meta"`).
+        type: Canonical lowercase device family (`"cpu"`, `"cuda"`, `"mps"`, `"meta"`, `"xpu"`, `"rocm"`).
         index: Non-negative device ordinal index.
     """
 
     type: str = "cpu"
     index: int = 0
+
+    def to_tier0_device(self) -> Result[CodecError, Device]:
+        """Convert this `TorchDeviceSpec` into a Tier-0 `Device` via `DEVICE_STR_CODEC`.
+
+        Returns:
+            `Ok(Device)` when valid, otherwise `Err(CodecError)`.
+        """
+        return DEVICE_STR_CODEC.decode(f"{self.type}:{self.index}")
 
 
 @dataclass(frozen=True)
@@ -178,39 +212,42 @@ ZERO_TORCH_TENSOR_ISO: CheckedIso[Tensor, SwitcherooTensor] = CheckedIso(
 
 
 def _encode_torch_dtype(dtype_name: str) -> CompilerDType:
-    """Encode a canonical PyTorch dtype string into `CompilerDType`.
+    """Encode a canonical PyTorch dtype string into Tier-0 `DType` via `parse_dtype_result`.
 
     Args:
         dtype_name: Canonical dtype name (e.g. `"float32"` or `"torch.float32"`).
 
     Returns:
-        Corresponding `CompilerDType` enum member.
+        Corresponding Tier-0 `DType` enum member.
     """
     normalized = (
         dtype_name.strip().lower().removeprefix("torch.").removeprefix("dtype.")
     )
-    return _CANONICAL_TORCH_DTYPE_MAP.get(normalized, CompilerDType.float32)
+    parsed = parse_dtype_result(normalized)
+    if isinstance(parsed, Ok) and parsed.value in _SUPPORTED_TORCH_DTYPES:
+        return parsed.value
+    return DType.float32
 
 
 def _decode_torch_dtype(wire_dtype: CompilerDType) -> Result[CodecError, str]:
-    """Decode a `CompilerDType` wire enum into a canonical PyTorch dtype string.
+    """Decode a Tier-0 `DType` wire enum into a canonical PyTorch dtype string via `DTYPE_STR_CODEC`.
 
     Args:
-        wire_dtype: Compiler `DType` enum value.
+        wire_dtype: Compiler/Tier-0 `DType` enum value.
 
     Returns:
         `Ok` canonical dtype string or `Err(CodecError)`.
     """
-    if wire_dtype.value not in _CANONICAL_TORCH_DTYPE_MAP:
+    if wire_dtype not in _SUPPORTED_TORCH_DTYPES:
         return Err(
             CodecError(
                 path=("dtype",),
                 expected="supported PyTorch DType",
-                actual_description=str(wire_dtype.value),
+                actual_description=DTYPE_STR_CODEC.encode(wire_dtype),
                 message=f"Unsupported PyTorch dtype {wire_dtype.value!r}",
             )
         )
-    return Ok(str(wire_dtype.value))
+    return Ok(DTYPE_STR_CODEC.encode(wire_dtype))
 
 
 ZERO_TORCH_DTYPE_CODEC: Codec[CompilerDType, str] = Codec(
@@ -220,7 +257,7 @@ ZERO_TORCH_DTYPE_CODEC: Codec[CompilerDType, str] = Codec(
 
 
 def _encode_torch_device(dev: TorchDeviceSpec) -> CompilerDevice:
-    """Encode a `TorchDeviceSpec` into a `ml_switcheroo_compiler.core.device.Device`.
+    """Encode a `TorchDeviceSpec` into a `ml_switcheroo_compiler.core.device.Device` via Tier-0 `parse_device_spec`.
 
     Args:
         dev: Frontend `TorchDeviceSpec` instance.
@@ -228,22 +265,25 @@ def _encode_torch_device(dev: TorchDeviceSpec) -> CompilerDevice:
     Returns:
         Canonical compiler `Device`.
     """
+    parsed = parse_tier0_device_spec(f"{dev.type}:{dev.index}")
+    if isinstance(parsed, Ok):
+        return CompilerDevice(parsed.value.device_type, parsed.value.index)
     return CompilerDevice(dev.type, dev.index)
 
 
 def _decode_torch_device(
     wire_dev: CompilerDevice,
 ) -> Result[CodecError, TorchDeviceSpec]:
-    """Decode a `ml_switcheroo_compiler.core.device.Device` into a `TorchDeviceSpec`.
+    """Decode a `ml_switcheroo_compiler.core.device.Device` into `TorchDeviceSpec` via Tier-0 `parse_device_spec`.
 
     Args:
         wire_dev: Compiler `Device` instance.
 
     Returns:
-        `Ok(TorchDeviceSpec)` or `Err(CodecError)` if device type is empty or ordinal is negative.
+        `Ok(TorchDeviceSpec)` or `Err(CodecError)` if device backend is empty or unrecognized.
     """
-    cleaned_type = wire_dev.type.strip().lower()
-    if not cleaned_type or wire_dev.index < 0:
+    raw_type = wire_dev.type.strip()
+    if not raw_type:
         return Err(
             CodecError(
                 path=("device",),
@@ -252,7 +292,17 @@ def _decode_torch_device(
                 message=f"Invalid compiler device ({wire_dev.type!r}, {wire_dev.index})",
             )
         )
-    return Ok(TorchDeviceSpec(type=cleaned_type, index=wire_dev.index))
+    parsed = parse_tier0_device_spec(f"{raw_type}:{wire_dev.index}")
+    if isinstance(parsed, Err):
+        return Err(
+            CodecError(
+                path=("device",),
+                expected="supported Tier-0 DeviceType with non-negative ordinal",
+                actual_description=f"({wire_dev.type!r}, {wire_dev.index})",
+                message=parsed.error.reason,
+            )
+        )
+    return Ok(TorchDeviceSpec(type=parsed.value.type, index=parsed.value.index))
 
 
 ZERO_TORCH_DEVICE_CODEC: Codec[CompilerDevice, TorchDeviceSpec] = Codec(
@@ -906,10 +956,20 @@ def build_default_torch_dialect_samples() -> DialectLawSamples[
     return DialectLawSamples(
         frontend_tensors=(t_a, t_b),
         compiler_tensors=(t_a._tensor, t_b._tensor),
-        frontend_dtypes=("float32", "float64", "int64", "int32", "bool"),
+        frontend_dtypes=(
+            "float32",
+            "float64",
+            "bfloat16",
+            "float8_e4m3fn",
+            "int64",
+            "int32",
+            "bool",
+        ),
         compiler_dtypes=(
             CompilerDType.float32,
             CompilerDType.float64,
+            CompilerDType.bfloat16,
+            CompilerDType.float8_e4m3fn,
             CompilerDType.int64,
             CompilerDType.int32,
             CompilerDType.bool,
@@ -918,11 +978,17 @@ def build_default_torch_dialect_samples() -> DialectLawSamples[
             TorchDeviceSpec("cpu", 0),
             TorchDeviceSpec("cuda", 0),
             TorchDeviceSpec("mps", 0),
+            TorchDeviceSpec("meta", 0),
+            TorchDeviceSpec("xpu", 0),
+            TorchDeviceSpec("rocm", 0),
         ),
         compiler_devices=(
             CompilerDevice("cpu", 0),
             CompilerDevice("cuda", 0),
             CompilerDevice("mps", 0),
+            CompilerDevice("meta", 0),
+            CompilerDevice("xpu", 0),
+            CompilerDevice("rocm", 0),
         ),
         sample_modules=(linear_mod,),
         sample_inputs=(t_a._tensor,),
@@ -951,6 +1017,15 @@ def verify_zero_torch_dialect_contract() -> Validation[
 
 __all__ = [
     "COMPILER_TENSOR_VALUE_EQ",
+    "DEVICE_EQ",
+    "DEVICE_HASH",
+    "DEVICE_ORD",
+    "DEVICE_PRETTY",
+    "DEVICE_STR_CODEC",
+    "DTYPE_EQ",
+    "DTYPE_HASH",
+    "DTYPE_ORD",
+    "DTYPE_STR_CODEC",
     "ZERO_TORCH_DEVICE_CODEC",
     "ZERO_TORCH_DEVICE_EQ",
     "ZERO_TORCH_DIALECT_CONTRACT",
@@ -962,11 +1037,20 @@ __all__ = [
     "ZERO_TORCH_RNG_WITNESS",
     "ZERO_TORCH_TENSOR_EQ",
     "ZERO_TORCH_TENSOR_ISO",
+    "ConvKernelLayout",
+    "DType",
+    "Device",
+    "DeviceType",
+    "LogicalMesh",
+    "PartitionSpec",
+    "SpatialLayout",
+    "StateParadigm",
     "TorchDeviceSpec",
     "TorchGeneratorSeed",
     "TorchLayoutSpec",
     "build_default_torch_dialect_samples",
     "functionalize_torch_module",
     "hydrate_torch_module_from_archive",
+    "parse_dtype_result",
     "verify_zero_torch_dialect_contract",
 ]

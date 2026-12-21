@@ -9,11 +9,11 @@
 [![Test Coverage](https://img.shields.io/badge/test_coverage-100%25-brightgreen.svg)](#)
 [![Doc Coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen.svg)](#)
 [![API Compliance](https://img.shields.io/badge/api_compliance-100%25-brightgreen.svg)](#)
-[![Version](https://img.shields.io/badge/version-2.15.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-2.16.0-blue.svg)](#)
 
 Zero-dependency pure Python implementation of the [PyTorch](https://github.com/pytorch/pytorch) API surface.
 
-*Current snapshot version: 2.15.0+cpu (`ml-ecosystem-snapshots` v0.0.9)*
+*Current snapshot version: 2.16.0+cpu (`ml-ecosystem-snapshots` v0.0.11)*
 
 ---
 
@@ -26,9 +26,9 @@ Zero-dependency pure Python implementation of the [PyTorch](https://github.com/p
 Instead, it relies on the computational heart of the ecosystem, [`ml-switcheroo-compiler`](https://github.com/SamuelMarks/ml-switcheroo-compiler). When a user executes code in `zero-pytorch`, the operations are captured using `ProxyTensors` that overload Python math dunders. It dynamically lifts mutable states (such as `nn.Parameter` or buffers) into purely functional graph inputs and outputs via the compiler's internal `lift_state` pass. 
 
 ### Key Features:
-- **Strictly zero external dependencies:** Relies solely on the Python Standard Library, `ml-switcheroo-ir` (`v0.0.9`), and `ml-switcheroo-compiler` (`v0.0.4`) at runtime, with an internal Haskell-inspired algebraic spine (`ZeroTorchDomainError` closed ADTs, `NewType` smart constructors, `CheckedIso`, `FrontendDialectContract`, `ProvenGraph`, and `Monoid` cotangent folding) underneath an unchanged PyTorch API.
+- **Strictly zero external dependencies:** Relies solely on the Python Standard Library, `ml-switcheroo-types` (`v0.0.2`), `ml-switcheroo-ir` (`v0.0.12`), and `ml-switcheroo-compiler` (`v0.0.7`) at runtime, with an internal Haskell-inspired algebraic spine (`ZeroTorchDomainError` closed ADTs, Tier-0 `NewType` smart constructors, `CheckedIso`, `FrontendDialectContract`, `ProvenGraph`, and `Monoid` cotangent folding) underneath an unchanged PyTorch API.
 - **Source-to-browser compilation ready:** Directly interoperates with [`ml-switcheroo-compiler`](https://github.com/SamuelMarks/ml-switcheroo-compiler)'s tracer tape, enabling compilation of [PyTorch](https://github.com/pytorch/pytorch) code into executable WASM or WebGPU binary code without pulling in the massive binaries of the real PyTorch framework.
-- **Identical API Surface:** Maintains strict signature compliance with [PyTorch](https://github.com/pytorch/pytorch) (`ml-ecosystem-snapshots` `v0.0.9` `torch_v2.15.0_cpu.json`), automatically validated against `ProvenSnapshot` GhostRef contracts to ensure drop-in compatibility. 100% of the targeted API is currently implemented.
+- **Identical API Surface:** Maintains strict signature compliance with [PyTorch](https://github.com/pytorch/pytorch) (`ml-ecosystem-snapshots` `v0.0.11` `torch_v2.16.0_cpu.json` and `aten_v2.16.0_cpu.json`), automatically validated against `ProvenSnapshot` GhostRef contracts to ensure drop-in compatibility. 100% of the targeted API is currently implemented.
 
 By bridging the familiar stateful [PyTorch](https://github.com/pytorch/pytorch) API with a purely functional compiler backend, `zero-pytorch` enables headless CI pipelines and embedded execution without the bloat of traditional ML frameworks.
 

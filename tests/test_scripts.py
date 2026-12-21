@@ -122,7 +122,7 @@ def test_check_api_snapshots_load_version(
             {
                 "schema_version": "2.0.0",
                 "target": "torch",
-                "version": "2.15.0+cpu",
+                "version": "2.16.0+cpu",
                 "categories": {
                     "array": [
                         {
@@ -153,7 +153,7 @@ def test_check_api_snapshots_load_version(
         home_dir=tmp_path,
         resolver_fn=lambda _name: Ok(str(proven_file)),
     )
-    assert ver_p == "2.15.0+cpu"
+    assert ver_p == "2.16.0+cpu"
     assert top_p == {"abs"}
 
     # 1b. Envelope valid (`schema_version == 2.0.0`), but hydration invalid (bad category name) -> falls back cleanly
@@ -163,7 +163,7 @@ def test_check_api_snapshots_load_version(
             {
                 "schema_version": "2.0.0",
                 "target": "torch",
-                "version": "2.15.0",
+                "version": "2.16.0",
                 "categories": {
                     "INVALID CATEGORY!": [
                         {
@@ -182,7 +182,7 @@ def test_check_api_snapshots_load_version(
         home_dir=tmp_path,
         resolver_fn=lambda _name: str(hyd_invalid_file),
     )
-    assert ver_hi == "2.15.0"
+    assert ver_hi == "2.16.0"
     assert top_hi == {"abs"}
 
     # 2. Fallback synthetic JSON dict without schema_version envelope
@@ -190,7 +190,7 @@ def test_check_api_snapshots_load_version(
     resolved_file.write_text(
         json.dumps(
             {
-                "version": "2.15.0",
+                "version": "2.16.0",
                 "categories": {
                     "array": [
                         {"api_path": "torch.abs"},
@@ -209,13 +209,13 @@ def test_check_api_snapshots_load_version(
             home_dir=tmp_path,
             resolver_fn=lambda _name: str(resolved_file),
         )
-        == "2.15.0"
+        == "2.16.0"
     )
     ver, top_level = check_api_snapshots.load_ecosystem_snapshot(
         home_dir=tmp_path,
         resolver_fn=lambda _name: str(resolved_file),
     )
-    assert ver == "2.15.0"
+    assert ver == "2.16.0"
     assert top_level == {"abs"}
 
     # 3. Resolver returns `Err(SnapshotNotFoundFault)`
@@ -265,7 +265,7 @@ def test_check_api_snapshots_load_version(
     )
     assert (
         check_api_snapshots.load_ecosystem_snapshot_version(home_dir=tmp_path)
-        == "2.15.0"
+        == "2.16.0"
     )
 
     # 7. Cache file exists directly under ~/.cache/...
@@ -287,6 +287,70 @@ def test_check_api_snapshots_load_version(
         check_api_snapshots.load_ecosystem_snapshot_version(home_dir=tmp_path) is None
     )
 
+    # 8. home_dir is None: package resolver prioritized over ~/.cache, with ~/.cache fallback
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert (
+        check_api_snapshots.load_ecosystem_snapshot_version(
+            home_dir=None,
+            resolver_fn=lambda _name: Ok(str(resolved_file)),
+        )
+        == "2.16.0"
+    )
+    cache_file.write_text(
+        json.dumps({"version": "2.16.0-cache", "categories": {}}),
+        encoding="utf-8",
+    )
+    assert (
+        check_api_snapshots.load_ecosystem_snapshot_version(
+            home_dir=None,
+            resolver_fn=lambda name: Err(
+                SnapshotNotFoundFault(target=name, version=None, searched_paths=())
+            ),
+        )
+        == "2.16.0-cache"
+    )
+    cache_file.unlink()
+    assert (
+        check_api_snapshots.load_ecosystem_snapshot_version(
+            home_dir=None,
+            resolver_fn=lambda name: Err(
+                SnapshotNotFoundFault(target=name, version=None, searched_paths=())
+            ),
+        )
+        is None
+    )
+
+    # 9. ATen snapshot loading & exported names helper
+    aten_names = check_api_snapshots.generate_aten_exported_names()
+    assert "abs" in aten_names and "softshrink_backward" in aten_names
+    aten_sample = tmp_path / "aten_sample.json"
+    aten_sample.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "target": "aten",
+                "version": "2.16.0+cpu",
+                "categories": {
+                    "array": [
+                        {
+                            "name": "abs",
+                            "api_path": "aten.abs",
+                            "kind": "function",
+                            "params": [],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    aten_ver, aten_syms = check_api_snapshots.load_aten_snapshot(
+        resolver_fn=lambda _name: Ok(str(aten_sample)),
+    )
+    assert aten_ver == "2.16.0+cpu"
+    assert aten_syms == {"abs"}
+
 
 def test_check_api_snapshots_main(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -301,7 +365,12 @@ def test_check_api_snapshots_main(
     sample_snap = "fn()" + NL + "no_parens" + NL
 
     with pytest.raises(SystemExit) as exc:
-        check_api_snapshots.main(snapshot_text=sample_snap, eco_data=("2.15.0", {"fn"}))
+        check_api_snapshots.main(
+            snapshot_text=sample_snap,
+            eco_data=("2.16.0", {"fn"}),
+            aten_exported={"abs"},
+            aten_eco_data=("2.16.0+cpu", {"abs"}),
+        )
     assert exc.value.code == 0
 
     with pytest.raises(SystemExit) as exc2:
@@ -310,9 +379,18 @@ def test_check_api_snapshots_main(
 
     with pytest.raises(SystemExit) as exc3:
         check_api_snapshots.main(
-            snapshot_text=sample_snap, eco_data=("2.15.0", {"fn", "missing_fn"})
+            snapshot_text=sample_snap, eco_data=("2.16.0", {"fn", "missing_fn"})
         )
     assert exc3.value.code == 1
+
+    with pytest.raises(SystemExit) as exc_aten:
+        check_api_snapshots.main(
+            snapshot_text=sample_snap,
+            eco_data=("2.16.0", {"fn"}),
+            aten_exported={"abs"},
+            aten_eco_data=("2.16.0+cpu", {"abs", "missing_aten_op"}),
+        )
+    assert exc_aten.value.code == 1
 
     with pytest.raises(SystemExit) as exc4:
         runpy.run_path(
@@ -333,6 +411,8 @@ def test_check_compliance_verify_ecosystem_snapshot(
     # Direct tests of `_resolve_target_symbol`
     ok_t, _ = check_compliance._resolve_target_symbol("torch.Tensor.reshape")
     assert ok_t is True
+    ok_aten, _ = check_compliance._resolve_target_symbol("aten.abs")
+    assert ok_aten is True
     miss_t, _ = check_compliance._resolve_target_symbol(
         "torch.Tensor.nonexistent_method_xyz"
     )
@@ -402,7 +482,7 @@ def test_check_compliance_verify_ecosystem_snapshot(
             {
                 "schema_version": "2.0.0",
                 "target": "torch",
-                "version": "2.15.0+cpu",
+                "version": "2.16.0+cpu",
                 "categories": {
                     "activation": [
                         {
@@ -435,7 +515,7 @@ def test_check_compliance_verify_ecosystem_snapshot(
             {
                 "schema_version": "2.0.0",
                 "target": "torch",
-                "version": "2.15.0",
+                "version": "2.16.0",
                 "categories": {"BAD CAT!": []},
             }
         ),
@@ -455,6 +535,159 @@ def test_check_compliance_verify_ecosystem_snapshot(
     cache_file = cache_dir / check_compliance.TORCH_SNAPSHOT_FILENAME
     cache_file.write_text(json.dumps({"categories": "bad"}), encoding="utf-8")
     assert check_compliance.verify_ecosystem_snapshot(home_dir=tmp_path) == []
+
+    # 4b. home_dir is None package-first & ~/.cache fallback + verify_aten_snapshot branches
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert (
+        check_compliance.verify_ecosystem_snapshot(
+            home_dir=None,
+            resolver_fn=lambda _name: Ok(str(proven_comp)),
+        )
+        == []
+    )
+    assert (
+        check_compliance.verify_ecosystem_snapshot(
+            home_dir=None,
+            resolver_fn=lambda name: Err(
+                SnapshotNotFoundFault(target=name, version=None, searched_paths=())
+            ),
+        )
+        == []
+    )
+    cache_file.unlink()
+    assert (
+        check_compliance.verify_ecosystem_snapshot(
+            home_dir=None,
+            resolver_fn=lambda name: Err(
+                SnapshotNotFoundFault(target=name, version=None, searched_paths=())
+            ),
+        )
+        == []
+    )
+
+    assert (
+        check_compliance.verify_aten_snapshot(
+            home_dir=tmp_path,
+            resolver_fn=lambda name: Err(
+                SnapshotNotFoundFault(target=name, version=None, searched_paths=())
+            ),
+        )
+        == []
+    )
+    assert (
+        check_compliance.verify_aten_snapshot(
+            home_dir=tmp_path,
+            resolver_fn=lambda _name: str(resolved_file),
+        )
+        == []
+    )
+    aten_bad_cat = tmp_path / "aten_bad_cat.json"
+    aten_bad_cat.write_text(json.dumps({"categories": "bad"}), encoding="utf-8")
+    assert (
+        check_compliance.verify_aten_snapshot(
+            home_dir=tmp_path,
+            resolver_fn=lambda _name: str(aten_bad_cat),
+        )
+        == []
+    )
+    aten_hyd_bad = tmp_path / "aten_hyd_bad.json"
+    aten_hyd_bad.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "target": "aten",
+                "version": "2.16.0+cpu",
+                "categories": {"BAD CAT!": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        check_compliance.verify_aten_snapshot(
+            home_dir=tmp_path,
+            resolver_fn=lambda _name: str(aten_hyd_bad),
+        )
+        == []
+    )
+
+    aten_proven = tmp_path / "aten_proven.json"
+    aten_proven.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "target": "aten",
+                "version": "2.16.0+cpu",
+                "categories": {
+                    "array": [
+                        {
+                            "name": "abs",
+                            "api_path": "aten.abs",
+                            "kind": "function",
+                            "docstring": "ATen abs.",
+                            "params": [],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        check_compliance.verify_aten_snapshot(
+            home_dir=tmp_path,
+            resolver_fn=lambda _name: Ok(str(aten_proven)),
+        )
+        == []
+    )
+
+    def _no_doc_fn() -> None:
+        """Temporary docstring cleared at runtime to test missing docstring detection."""
+        return None
+
+    _no_doc_fn.__doc__ = None
+
+    aten_synth = tmp_path / "aten_synth.json"
+    aten_synth.write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "bad_list": "not_a_list",
+                    "array": [
+                        "not_a_dict",
+                        {"api_path": 123},
+                        {
+                            "api_path": "aten.abs",
+                            "docstring": "ok",
+                        },
+                        {
+                            "api_path": "aten.abs",
+                            "docstring": "duplicate_skipped",
+                        },
+                        {
+                            "api_path": "aten.nonexistent_xyz",
+                            "docstring": "missing",
+                        },
+                        {
+                            "api_path": "aten.undoc_op",
+                            "docstring": "needs doc",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    aten_issues = check_compliance.verify_aten_snapshot(
+        home_dir=tmp_path,
+        resolver_fn=lambda _name: str(aten_synth),
+        symbol_resolver_fn=lambda p: (
+            (True, _no_doc_fn)
+            if p == "aten.undoc_op"
+            else check_compliance._resolve_target_symbol(p)
+        ),
+    )
+    assert aten_issues == ["aten.nonexistent_xyz", "aten.undoc_op: missing docstring"]
 
     # 5. Categories with all item variants, TODO_PLAN.md unchecked items, Tensor methods, docstrings, fields, and params
     todo_plan = tmp_path / "TODO_PLAN.md"
@@ -1185,7 +1418,7 @@ def test_version_packaging_and_ci_configuration() -> None:
         .split(".")[:2]
     )
     assert zero_torch.__version__.startswith(f"{expected_minor}.")
-    assert zero_torch.__version__ == "2.15.0"
+    assert zero_torch.__version__ == "2.16.0"
 
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert f'"{zero_torch.__version__}"' not in pyproject_text

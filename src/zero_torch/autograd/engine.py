@@ -40,6 +40,8 @@ def _backward(
     retain_graph: bool | None = None,
     create_graph: bool = False,
     inputs: Sequence[Tensor] | Tensor | dict[str, Tensor] | None = None,
+    *,
+    disallow_implicit_grad_accumulation: bool = False,
 ) -> dict[int, Tensor]:
     """Computes the sum of gradients of given tensors w.r.t. graph leaves.
 
@@ -49,6 +51,7 @@ def _backward(
         retain_graph: If False, the graph used to compute the grad will be freed.
         create_graph: If True, graph of the derivative will be constructed.
         inputs: Optional leaf/intermediate tensors to restrict `.grad` accumulation to.
+        disallow_implicit_grad_accumulation: If True, raises `RuntimeError` instead of implicitly accumulating multiple gradient contributions.
 
     Returns:
         Dictionary mapping `id(tensor)` to computed gradient `Tensor`.
@@ -112,10 +115,20 @@ def _backward(
     node_grads: dict[int, list[Tensor]] = {}
     for t, g in zip(tensor_seq, grad_seq):
         g_hooked = _run_tensor_hooks(t, g)
-        computed_grads[id(t)] = g_hooked
+        if disallow_implicit_grad_accumulation and id(t) in computed_grads:
+            raise RuntimeError(
+                "Implicit gradient accumulation is disallowed when disallow_implicit_grad_accumulation=True"
+            )
+        computed_grads[id(t)] = accumulate_nonnull_cotangent(
+            computed_grads.get(id(t)), g_hooked
+        )
         if t.grad_fn is not None:
             node_grads.setdefault(id(t.grad_fn), []).append(g_hooked)
         elif t.requires_grad and (allowed_ids is None or id(t) in allowed_ids):
+            if disallow_implicit_grad_accumulation and t.grad is not None:
+                raise RuntimeError(
+                    "Implicit gradient accumulation into existing .grad is disallowed when disallow_implicit_grad_accumulation=True"
+                )
             t.grad = TENSOR_COTANGENT_MONOID.combine(t.grad, g_hooked)
 
     with set_grad_enabled(create_graph):
@@ -123,6 +136,10 @@ def _backward(
             if id(node) not in node_grads:
                 continue
             grads = node_grads[id(node)]
+            if disallow_implicit_grad_accumulation and len(grads) > 1:
+                raise RuntimeError(
+                    "Implicit gradient accumulation across multiple forward uses is disallowed when disallow_implicit_grad_accumulation=True"
+                )
             g = _require_not_none(TENSOR_COTANGENT_MONOID.mconcat(grads))
 
             for out_t in node.output_tensors:
@@ -131,6 +148,10 @@ def _backward(
                 if out_t._retains_grad and (
                     allowed_ids is None or id(out_t) in allowed_ids
                 ):
+                    if disallow_implicit_grad_accumulation and out_t.grad is not None:
+                        raise RuntimeError(
+                            "Implicit gradient accumulation into retained .grad is disallowed when disallow_implicit_grad_accumulation=True"
+                        )
                     out_t.grad = TENSOR_COTANGENT_MONOID.combine(out_t.grad, g)
 
             raw_res = node(g)
@@ -144,10 +165,24 @@ def _backward(
                     if grad_i is not None:
                         if isinstance(next_fn, Tensor):
                             grad_i = _run_tensor_hooks(next_fn, grad_i)
+                            if (
+                                disallow_implicit_grad_accumulation
+                                and id(next_fn) in computed_grads
+                            ):
+                                raise RuntimeError(
+                                    "Implicit gradient accumulation across multiple uses of leaf tensor is disallowed when disallow_implicit_grad_accumulation=True"
+                                )
                             computed_grads[id(next_fn)] = accumulate_nonnull_cotangent(
                                 computed_grads.get(id(next_fn)), grad_i
                             )
                             if allowed_ids is None or id(next_fn) in allowed_ids:
+                                if (
+                                    disallow_implicit_grad_accumulation
+                                    and next_fn.grad is not None
+                                ):
+                                    raise RuntimeError(
+                                        "Implicit gradient accumulation into existing leaf .grad is disallowed when disallow_implicit_grad_accumulation=True"
+                                    )
                                 next_fn.grad = accumulate_nonnull_cotangent(
                                     next_fn.grad, grad_i
                                 )

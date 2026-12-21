@@ -651,6 +651,8 @@ class Tensor:
         retain_graph: _builtin_bool | None = None,
         create_graph: _builtin_bool = False,
         inputs: Sequence[Tensor] | Tensor | dict[str, Tensor] | None = None,
+        *,
+        disallow_implicit_grad_accumulation: _builtin_bool = False,
     ) -> None:
         """Computes the gradient of current tensor w.r.t. graph leaves.
 
@@ -659,6 +661,7 @@ class Tensor:
             retain_graph: If False, the graph used to compute the grads will be freed.
             create_graph: If True, graph of the derivative will be constructed.
             inputs: Optional inputs w.r.t. which the gradient will be accumulated.
+            disallow_implicit_grad_accumulation: If True, raises `RuntimeError` instead of implicitly accumulating multiple gradient contributions.
         """
         if self.grad_fn is None and not self.requires_grad:
             raise RuntimeError(
@@ -674,7 +677,14 @@ class Tensor:
                 )
             gradient = zero_torch.ones_like(self)
 
-        _backward(self, gradient, retain_graph, create_graph, inputs=inputs)
+        _backward(
+            self,
+            gradient,
+            retain_graph,
+            create_graph,
+            inputs=inputs,
+            disallow_implicit_grad_accumulation=disallow_implicit_grad_accumulation,
+        )
 
     @property
     def device(self) -> str:

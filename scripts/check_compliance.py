@@ -1,4 +1,4 @@
-"""Validates zero_torch API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.9."""
+"""Validates zero_torch API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.11."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from ml_ecosystem_snapshots import (
     prove_envelope_valid,
     upgrade_to_hydrated,
 )
-from ml_switcheroo_ir import Err, Ok, Result
+from ml_switcheroo_types import Err, Ok, Result
 
 import zero_torch
 import zero_torch.autograd as zt_autograd
@@ -70,7 +70,8 @@ SignatureFn: TypeAlias = Callable[[ResolvedCallable], inspect.Signature]
 SnapshotResolverResult: TypeAlias = Union[str, Result[SnapshotNotFoundFault, str]]
 SnapshotResolverFn: TypeAlias = Callable[[str], SnapshotResolverResult]
 
-TORCH_SNAPSHOT_FILENAME = "torch_v2.15.0_cpu.json"
+TORCH_SNAPSHOT_FILENAME = "torch_v2.16.0_cpu.json"
+ATEN_SNAPSHOT_FILENAME = "aten_v2.16.0_cpu.json"
 
 _SNAPSHOT_HELPER_EXCLUSIONS: set[str] = {
     "Any",
@@ -127,6 +128,8 @@ def _resolve_target_symbol(api_path: str) -> tuple[bool, ResolvedSymbol]:
         Tuple `(exists, resolved_symbol)` where `exists` is True if the symbol is defined.
     """
     parts = api_path.split(".")
+    if len(parts) == 2 and parts[0] == "aten":
+        parts = ["torch", "ops", "aten", parts[1]]
     sym_name = parts[-1]
     if len(parts) == 3 and parts[1] == "Tensor":
         for cls in inspect.getmro(zero_torch.Tensor):
@@ -146,36 +149,26 @@ def _resolve_target_symbol(api_path: str) -> tuple[bool, ResolvedSymbol]:
     return False, None
 
 
-def _resolve_snapshot_file(
-    home_dir: Path | None = None,
+def _try_resolve_via_package(
+    filename: str,
     resolver_fn: SnapshotResolverFn | None = None,
 ) -> Path | None:
-    """Resolves the path to `torch_v2.15.0_cpu.json` via local cache or `resolve_snapshot_path`.
+    """Resolves `filename` via the installed `ml_ecosystem_snapshots` package resolver.
 
     Args:
-        home_dir: Optional override for user home directory path.
+        filename: Target snapshot filename (`torch_v2.16.0_cpu.json` or `aten_v2.16.0_cpu.json`).
         resolver_fn: Optional override returning either a path string or `Result[SnapshotNotFoundFault, str]`.
 
     Returns:
         Existing `Path` to the snapshot file if available, otherwise `None`.
     """
-    base_home = Path.home() if home_dir is None else home_dir
-    cache_path = (
-        base_home
-        / ".cache"
-        / "ml_ecosystem_snapshots"
-        / "snapshots"
-        / TORCH_SNAPSHOT_FILENAME
-    )
-    if cache_path.exists():
-        return cache_path
     try:
         if resolver_fn is not None:
-            raw_res = resolver_fn(TORCH_SNAPSHOT_FILENAME)
+            raw_res = resolver_fn(filename)
         else:
             from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 
-            raw_res = resolve_snapshot_path(TORCH_SNAPSHOT_FILENAME)
+            raw_res = resolve_snapshot_path(filename)
         if isinstance(raw_res, Err):
             return None
         resolved_str = raw_res.value if isinstance(raw_res, Ok) else raw_res
@@ -185,6 +178,38 @@ def _resolve_snapshot_file(
     except ImportError:
         return None
     return None
+
+
+def _resolve_snapshot_file(
+    home_dir: Path | None = None,
+    resolver_fn: SnapshotResolverFn | None = None,
+    filename: str = TORCH_SNAPSHOT_FILENAME,
+) -> Path | None:
+    """Resolves the path to a canonical snapshot prioritizing `resolve_snapshot_path` unless `home_dir` is overridden.
+
+    Args:
+        home_dir: Optional override for user home directory path (checked first when explicitly provided).
+        resolver_fn: Optional override returning either a path string or `Result[SnapshotNotFoundFault, str]`.
+        filename: Target snapshot filename (`torch_v2.16.0_cpu.json` or `aten_v2.16.0_cpu.json`).
+
+    Returns:
+        Existing `Path` to the snapshot file if available, otherwise `None`.
+    """
+    if home_dir is not None:
+        override_cache = (
+            home_dir / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / filename
+        )
+        if override_cache.exists():
+            return override_cache
+        return _try_resolve_via_package(filename, resolver_fn=resolver_fn)
+
+    pkg_path = _try_resolve_via_package(filename, resolver_fn=resolver_fn)
+    if pkg_path is not None:
+        return pkg_path
+    default_cache = (
+        Path.home() / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / filename
+    )
+    return default_cache if default_cache.exists() else None
 
 
 def verify_ecosystem_snapshot(
@@ -337,8 +362,72 @@ def verify_ecosystem_snapshot(
     return missing
 
 
+def verify_aten_snapshot(
+    home_dir: Path | None = None,
+    resolver_fn: SnapshotResolverFn | None = None,
+    symbol_resolver_fn: SymbolResolverFn = _resolve_target_symbol,
+) -> list[str]:
+    """Verifies that `zero_torch.ops.aten` implements all operators in `aten_v2.16.0_cpu.json`.
+
+    Args:
+        home_dir: Optional override for user home directory path.
+        resolver_fn: Optional override for `resolve_snapshot_path`.
+        symbol_resolver_fn: Symbol lookup function (defaults to `_resolve_target_symbol`).
+
+    Returns:
+        List of missing or undocumented `aten.*` operator descriptions, or empty list if conformant.
+    """
+    snap_path = _resolve_snapshot_file(
+        home_dir=home_dir,
+        resolver_fn=resolver_fn,
+        filename=ATEN_SNAPSHOT_FILENAME,
+    )
+    if snap_path is None:
+        return []
+
+    raw = json.loads(snap_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return []
+
+    env_val = prove_envelope_valid(raw)
+    if isinstance(env_val, Valid):
+        hyd_val = upgrade_to_hydrated(env_val.value)
+        if isinstance(hyd_val, Valid):
+            raw = hyd_val.value.to_wire_dict()
+
+    categories = raw.get("categories")
+    if not isinstance(categories, dict):
+        return []
+
+    seen_paths: set[str] = set()
+    missing: list[str] = []
+    for items in categories.values():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            api_path = item.get("api_path")
+            if not isinstance(api_path, str) or api_path in seen_paths:
+                continue
+            seen_paths.add(api_path)
+            exists, sym_obj = symbol_resolver_fn(api_path)
+            if not exists:
+                missing.append(api_path)
+                continue
+            if (
+                isinstance(
+                    sym_obj, (type, FunctionType, MethodType, BuiltinFunctionType)
+                )
+                and not inspect.getdoc(sym_obj)
+                and item.get("docstring")
+            ):
+                missing.append(f"{api_path}: missing docstring")
+    return missing
+
+
 def main(snapshot_missing_override: list[str] | None = None) -> None:
-    """Checks API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.9.
+    """Checks API compliance against SEMANTIC_PLAN.md, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.11.
 
     Args:
         snapshot_missing_override: Optional override list for snapshot missing APIs.
@@ -401,7 +490,7 @@ def main(snapshot_missing_override: list[str] | None = None) -> None:
                 missing.append(f"{mod_name}.{f_name}")
 
     snapshot_missing = (
-        verify_ecosystem_snapshot()
+        verify_ecosystem_snapshot() + verify_aten_snapshot()
         if snapshot_missing_override is None
         else snapshot_missing_override
     )

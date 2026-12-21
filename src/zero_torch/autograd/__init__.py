@@ -85,7 +85,9 @@ def backward(
     retain_graph: bool | None = None,
     create_graph: bool = False,
     grad_variables: Tensor | Sequence[Tensor | None] | None = None,
-    inputs: Sequence[Tensor] | Tensor | None = None,
+    inputs: Sequence[Tensor] | Tensor | dict[str, Tensor] | None = None,
+    *,
+    disallow_implicit_grad_accumulation: bool = False,
 ) -> None:
     """Computes the sum of gradients of given tensors with respect to graph leaves.
 
@@ -96,6 +98,7 @@ def backward(
         create_graph: If True, graph of the derivative will be constructed.
         grad_variables: Deprecated alias for `grad_tensors`.
         inputs: Inputs w.r.t. which the gradient will be accumulated into `.grad`.
+        disallow_implicit_grad_accumulation: If True, raises `RuntimeError` instead of implicitly accumulating multiple gradient contributions.
     """
     eff_grads = grad_tensors if grad_tensors is not None else grad_variables
     _backward(
@@ -104,6 +107,7 @@ def backward(
         retain_graph=retain_graph,
         create_graph=create_graph,
         inputs=inputs,
+        disallow_implicit_grad_accumulation=disallow_implicit_grad_accumulation,
     )
 
 
@@ -117,6 +121,8 @@ def grad(
     allow_unused: bool | None = None,
     is_grads_batched: bool = False,
     materialize_grads: bool = False,
+    *,
+    disallow_implicit_grad_accumulation: bool = False,
 ) -> tuple[Tensor | None, ...]:
     """Computes and returns the sum of gradients of outputs with respect to the inputs.
 
@@ -130,6 +136,7 @@ def grad(
         allow_unused: If False, specifying inputs that were not used when computing outputs raises an error.
         is_grads_batched: If True, the first dimension of each grad_output is the batch dimension.
         materialize_grads: If True, sets unused input gradients to zeros instead of None.
+        disallow_implicit_grad_accumulation: If True, raises `RuntimeError` when an input or intermediate tensor receives multiple gradient contributions.
 
     Returns:
         Tuple of gradients corresponding to each input in `inputs`.
@@ -141,13 +148,19 @@ def grad(
         inp.grad = None
 
     eff_retain = True if retain_graph is None else retain_graph
-    computed = _backward(
-        outputs,
-        grad_outputs,
-        retain_graph=eff_retain,
-        create_graph=create_graph,
-        inputs=in_list,
-    )
+    try:
+        computed = _backward(
+            outputs,
+            grad_outputs,
+            retain_graph=eff_retain,
+            create_graph=create_graph,
+            inputs=in_list,
+            disallow_implicit_grad_accumulation=disallow_implicit_grad_accumulation,
+        )
+    except RuntimeError:
+        for inp, old_g in zip(in_list, saved_grads):
+            inp.grad = old_g
+        raise
 
     result: list[Tensor | None] = []
     for inp, old_g in zip(in_list, saved_grads):

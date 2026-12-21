@@ -82,7 +82,7 @@ from zero_torch._ops_runtime import (
     _set_num_threads,
     _use_deterministic_algorithms,
 )
-from zero_torch._types import OpArg
+from zero_torch._types import OpArg, parse_torch_dtype, promote_torch_dtypes
 from zero_torch.tensor import Tensor
 
 
@@ -2820,29 +2820,32 @@ def clamp_(
 
 
 def clamp_max(
-    input: OpArg = None, max: OpArg = None, *args: OpArg, **kwargs: OpArg
+    input: OpArg = None,
+    max: OpArg = None,
+    *args: OpArg,
+    out: Tensor | None = None,
+    **kwargs: OpArg,
 ) -> Tensor:
-    """Applies `torch.clamp_max`.
+    """Clamps each element of `input` to be at most `max`.
 
     Args:
-        input: Parameter `input`.
-        max: Parameter `max`.
+        input: Input tensor.
+        max: Upper bound scalar or tensor.
         *args: Additional positional arguments.
+        out: Optional output tensor written in-place.
         **kwargs: Additional keyword arguments.
 
     Returns:
-        Result of `torch.clamp_max`.
+        Clamped `Tensor` (or `out` when provided).
     """
-    _ = (
-        input,
-        max,
-        args,
-        kwargs,
-    )
-    return zero_torch.clamp(
+    _ = (args, kwargs)
+    res = zero_torch.clamp(
         _as_tensor(input),
         max=max if isinstance(max, (_builtin_int, _builtin_float, Tensor)) else None,
     )
+    if isinstance(out, Tensor):
+        return out.copy_(res)
+    return res
 
 
 def clamp_max_(
@@ -2872,29 +2875,32 @@ def clamp_max_(
 
 
 def clamp_min(
-    input: OpArg = None, min: OpArg = None, *args: OpArg, **kwargs: OpArg
+    input: OpArg = None,
+    min: OpArg = None,
+    *args: OpArg,
+    out: Tensor | None = None,
+    **kwargs: OpArg,
 ) -> Tensor:
-    """Applies `torch.clamp_min`.
+    """Clamps each element of `input` to be at least `min`.
 
     Args:
-        input: Parameter `input`.
-        min: Parameter `min`.
+        input: Input tensor.
+        min: Lower bound scalar or tensor.
         *args: Additional positional arguments.
+        out: Optional output tensor written in-place.
         **kwargs: Additional keyword arguments.
 
     Returns:
-        Result of `torch.clamp_min`.
+        Clamped `Tensor` (or `out` when provided).
     """
-    _ = (
-        input,
-        min,
-        args,
-        kwargs,
-    )
-    return zero_torch.clamp(
+    _ = (args, kwargs)
+    res = zero_torch.clamp(
         _as_tensor(input),
         min=min if isinstance(min, (_builtin_int, _builtin_float, Tensor)) else None,
     )
+    if isinstance(out, Tensor):
+        return out.copy_(res)
+    return res
 
 
 def clamp_min_(
@@ -11754,27 +11760,52 @@ def profiler_allow_cudagraph_cupti_lazy_reinit_cuda12(
     return None
 
 
+def _coerce_promote_dtype(arg: OpArg) -> DType:
+    """Coerces a `DType`, dtype string, `Tensor`, or scalar to a Tier-0 `DType`.
+
+    Args:
+        arg: Candidate dtype, tensor, or scalar value.
+
+    Returns:
+        Resolved Tier-0 `DType`.
+    """
+    if isinstance(arg, DType):
+        return arg
+    if isinstance(arg, Tensor):
+        return arg.dtype
+    if isinstance(arg, str):
+        try:
+            return parse_torch_dtype(arg)
+        except TypeError:
+            return DType.float32
+    if isinstance(arg, _builtin_bool):
+        return DType.bool
+    if isinstance(arg, _builtin_int):
+        return DType.int64
+    if isinstance(arg, builtins.complex):
+        return DType.complex64
+    return DType.float32
+
+
 def promote_types(
     type1: OpArg = None, type2: OpArg = None, *args: OpArg, **kwargs: OpArg
 ) -> DType:
-    """Applies `torch.promote_types`.
+    """Promotes two PyTorch dtypes to the smallest common Tier-0 `DType` of sufficient size and category.
 
     Args:
-        type1: Parameter `type1`.
-        type2: Parameter `type2`.
+        type1: First `torch.dtype` or dtype alias.
+        type2: Second `torch.dtype` or dtype alias.
         *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
-        Result of `torch.promote_types`.
+        Promoted Tier-0 `DType`.
     """
-    _ = (
-        type1,
-        type2,
-        args,
-        kwargs,
+    _ = (args, kwargs)
+    return promote_torch_dtypes(
+        _coerce_promote_dtype(type1),
+        _coerce_promote_dtype(type2),
     )
-    return DType.Float32
 
 
 def put(
@@ -12949,24 +12980,22 @@ def resolve_neg(input: OpArg = None, *args: OpArg, **kwargs: OpArg) -> Tensor:
 def result_type(
     tensor1: OpArg = None, tensor2: OpArg = None, *args: OpArg, **kwargs: OpArg
 ) -> DType:
-    """Applies `torch.result_type`.
+    """Returns the Tier-0 `torch.dtype` that would result from performing an arithmetic operation on `tensor1` and `tensor2`.
 
     Args:
-        tensor1: Parameter `tensor1`.
-        tensor2: Parameter `tensor2`.
+        tensor1: First tensor or scalar operand.
+        tensor2: Second tensor or scalar operand.
         *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
-        Result of `torch.result_type`.
+        Resulting Tier-0 `DType`.
     """
-    _ = (
-        tensor1,
-        tensor2,
-        args,
-        kwargs,
+    _ = (args, kwargs)
+    return promote_torch_dtypes(
+        _coerce_promote_dtype(tensor1),
+        _coerce_promote_dtype(tensor2),
     )
-    return DType.Float32
 
 
 def rms_norm(

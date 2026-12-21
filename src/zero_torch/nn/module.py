@@ -210,8 +210,15 @@ def _is_relevant_instruction(op: _BytecodeOp) -> bool:
     return op.opname not in _IGNORED_BYTECODE_OPS
 
 
+_FUSED_FAST_PAIR_OPS: dict[str, tuple[str, str]] = {
+    "LOAD_FAST_LOAD_FAST": ("LOAD_FAST", "LOAD_FAST"),
+    "STORE_FAST_LOAD_FAST": ("STORE_FAST", "LOAD_FAST"),
+    "STORE_FAST_STORE_FAST": ("STORE_FAST", "STORE_FAST"),
+}
+
+
 def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
-    """Extracts non-cache bytecode instructions from `code`.
+    """Extracts non-cache bytecode instructions from `code`, expanding Python 3.13+ fused fast-local pairs.
 
     Args:
         code: Compiled Python code object.
@@ -222,6 +229,21 @@ def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
     raw_ops: list[_BytecodeOp] = []
     for ins in dis.get_instructions(code):
         raw_arg = ins.argval
+        fused_pair = _FUSED_FAST_PAIR_OPS.get(ins.opname)
+        if (
+            fused_pair is not None
+            and isinstance(raw_arg, tuple)
+            and len(raw_arg) == 2
+            and isinstance(raw_arg[0], str)
+            and isinstance(raw_arg[1], str)
+        ):
+            raw_ops.append(
+                _BytecodeOp(opname=fused_pair[0], offset=ins.offset, argval=raw_arg[0])
+            )
+            raw_ops.append(
+                _BytecodeOp(opname=fused_pair[1], offset=ins.offset, argval=raw_arg[1])
+            )
+            continue
         clean_arg: str | int | None = (
             raw_arg
             if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import functools
 import math
 import operator
 from collections.abc import Callable, Sequence
+from enum import Enum
 
 import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core import config
@@ -17,10 +19,12 @@ from ml_switcheroo_compiler.ops.nn.normalization import (
 from ml_switcheroo_compiler.ops.reductions.api_utils import _emit_reduction_node
 from ml_switcheroo_compiler.ops.shape.indexing import where as _where
 from ml_switcheroo_compiler.ops.shape.utils import _emit_shape_node
+from ml_switcheroo_types import Err, parse_canonical_axis
 
 import zero_torch
 from zero_torch._tensor_views import _to_compiler_shape
 from zero_torch._types import (
+    DTypeLike,
     OpArg,
     OptSize2d,
     OptSizeNd,
@@ -30,6 +34,7 @@ from zero_torch._types import (
     Size1d,
     Size2d,
     Size3d,
+    parse_torch_dtype,
 )
 from zero_torch.tensor import Tensor, _to_tensor, _wrap
 from zero_torch.tracing import _tracer
@@ -4564,6 +4569,279 @@ def scaled_addmm_(
     return input.copy_(updated)
 
 
+class ScalingType(str, Enum):
+    """Blockwise quantization region shape specification for `quantize_tensor`."""
+
+    BlockWise1x32 = "BlockWise1x32"
+
+
+class ScalingAlgorithm(str, Enum):
+    """Blockwise scale derivation algorithm for `quantize_tensor`."""
+
+    MXFP_E8M0_RU = "MXFP_E8M0_RU"
+
+
+class SwizzleType(str, Enum):
+    """Scale tensor swizzle layout mode for `quantize_tensor`."""
+
+    NO_SWIZZLE = "NO_SWIZZLE"
+    SWIZZLE_32_4_4 = "SWIZZLE_32_4_4"
+
+
+_ScalingType = ScalingType
+_SwizzleType = SwizzleType
+
+
+def _extract_flat_floats_from_tensor(t: Tensor) -> list[float]:
+    """Flattens a detached `Tensor` into a 1-D list of Python `float` values.
+
+    Args:
+        t: Detached tensor to flatten (must have `numel() >= 1`).
+
+    Returns:
+        1-D list of float values in row-major order.
+    """
+    numel = int(t.numel())
+    flat_raw = zero_torch.reshape(t, (numel,)).tolist()
+    seq_raw = flat_raw if isinstance(flat_raw, list) else [flat_raw]
+    return [
+        float(v.real) if isinstance(v, builtins.complex) else float(v)
+        for v in seq_raw
+        if isinstance(v, (int, float, bool, builtins.complex))
+    ]
+
+
+def quantize_tensor(
+    input: Tensor,
+    *,
+    dim: tuple[int, int],
+    scaling_type: ScalingType | str,
+    qdata_dtype: DTypeLike,
+    scaling_algorithm: ScalingAlgorithm | str,
+    swizzle_type: SwizzleType | str,
+    scaling_type_use_square_block_size: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Subdivides `input` into 2D blockwise regions along `dim` and returns MXFP8 `(qdata, scale)`.
+
+    Args:
+        input: Input tensor with at least 2 dimensions (`float16`, `bfloat16`, or `float32`).
+        dim: Ordered `(outer, inner)` quantization axes.
+        scaling_type: Block region size specification (e.g. `ScalingType.BlockWise1x32`).
+        qdata_dtype: Target quantized tensor dtype (e.g. `torch.float8_e4m3fn`).
+        scaling_algorithm: Scale computation algorithm (e.g. `ScalingAlgorithm.MXFP_E8M0_RU`).
+        swizzle_type: Output scale layout (`SwizzleType.NO_SWIZZLE` or `SwizzleType.SWIZZLE_32_4_4`).
+        scaling_type_use_square_block_size: If True, shares scales over `32x32` square blocks (requires `SWIZZLE_32_4_4`).
+
+    Returns:
+        Tuple `(qdata, scale)` preserving `input` axis positions.
+    """
+    ndim = len(input.shape)
+    if ndim < 2:
+        raise ValueError("quantize_tensor requires input with at least 2 dimensions.")
+    outer_res = parse_canonical_axis(dim[0], ndim)
+    inner_res = parse_canonical_axis(dim[1], ndim)
+    if isinstance(outer_res, Err) or isinstance(inner_res, Err):
+        raise IndexError(f"Invalid dim={dim!r} for input of rank {ndim}.")
+    outer_ax = int(outer_res.value)
+    inner_ax = int(inner_res.value)
+    if outer_ax == inner_ax:
+        raise ValueError(f"quantize_tensor dim axes must be distinct, got {dim!r}.")
+
+    sc_type_str = (
+        scaling_type.value
+        if isinstance(scaling_type, ScalingType)
+        else str(scaling_type)
+    )
+    if sc_type_str != ScalingType.BlockWise1x32.value:
+        raise ValueError(f"Unsupported scaling_type: {scaling_type!r}.")
+    alg_str = (
+        scaling_algorithm.value
+        if isinstance(scaling_algorithm, ScalingAlgorithm)
+        else str(scaling_algorithm)
+    )
+    if alg_str != ScalingAlgorithm.MXFP_E8M0_RU.value:
+        raise ValueError(f"Unsupported scaling_algorithm: {scaling_algorithm!r}.")
+    swz_str = (
+        swizzle_type.value
+        if isinstance(swizzle_type, SwizzleType)
+        else str(swizzle_type)
+    )
+    if swz_str not in (SwizzleType.NO_SWIZZLE.value, SwizzleType.SWIZZLE_32_4_4.value):
+        raise ValueError(f"Unsupported swizzle_type: {swizzle_type!r}.")
+    if (
+        scaling_type_use_square_block_size
+        and swz_str != SwizzleType.SWIZZLE_32_4_4.value
+    ):
+        raise ValueError(
+            "scaling_type_use_square_block_size=True is only supported with SwizzleType.SWIZZLE_32_4_4."
+        )
+
+    raw_shape = tuple(int(d) for d in input.shape)
+    outer_size = raw_shape[outer_ax]
+    inner_size = raw_shape[inner_ax]
+    if inner_size < 32 or inner_size % 32 != 0:
+        raise ValueError(
+            f"Inner quantization dimension size must be a positive multiple of 32, got {inner_size}."
+        )
+    if scaling_type_use_square_block_size and (outer_size < 32 or outer_size % 32 != 0):
+        raise ValueError(
+            f"Square block quantization requires outer dimension multiple of 32, got {outer_size}."
+        )
+
+    resolved_qdtype = parse_torch_dtype(qdata_dtype)
+    target_qdtype = (
+        resolved_qdtype if resolved_qdtype is not None else DType.float8_e4m3fn
+    )
+
+    batch_axes = [ax for ax in range(ndim) if ax not in (outer_ax, inner_ax)]
+    batch_shape = [raw_shape[ax] for ax in batch_axes]
+    batch_numel = math.prod(batch_shape) if batch_shape else 1
+    perm = batch_axes + [outer_ax, inner_ax]
+    inv_perm = [0] * ndim
+    for new_pos, orig_ax in enumerate(perm):
+        inv_perm[orig_ax] = new_pos
+
+    perm_t = zero_torch.permute(input.detach(), perm)
+    flat_vals = _extract_flat_floats_from_tensor(perm_t)
+    qdata_flat = [0.0] * len(flat_vals)
+
+    num_k_blocks = inner_size // 32
+    block_m = 32 if scaling_type_use_square_block_size else 1
+    scale_grid = [0] * (batch_numel * outer_size * num_k_blocks)
+
+    plane_stride = outer_size * inner_size
+    scale_plane_stride = outer_size * num_k_blocks
+
+    for b_idx in range(batch_numel):
+        base_v = b_idx * plane_stride
+        base_s = b_idx * scale_plane_stride
+        for m_start in range(0, outer_size, block_m):
+            for kb_idx in range(num_k_blocks):
+                k_start = kb_idx * 32
+                block_elems: list[float] = []
+                for dm in range(block_m):
+                    row_off = base_v + (m_start + dm) * inner_size + k_start
+                    block_elems.extend(flat_vals[row_off : row_off + 32])
+
+                has_non_finite = any(
+                    math.isnan(v) or math.isinf(v) for v in block_elems
+                )
+                if has_non_finite:
+                    biased_exp = 255
+                    for dm in range(block_m):
+                        row_off = base_v + (m_start + dm) * inner_size + k_start
+                        for dk in range(32):
+                            qdata_flat[row_off + dk] = float("nan")
+                else:
+                    amax = max(abs(v) for v in block_elems)
+                    if amax == 0.0:
+                        biased_exp = 0
+                        for dm in range(block_m):
+                            row_off = base_v + (m_start + dm) * inner_size + k_start
+                            for dk in range(32):
+                                qdata_flat[row_off + dk] = 0.0
+                    else:
+                        unbiased_exp = max(
+                            -127, min(127, math.ceil(math.log2(amax / 448.0)))
+                        )
+                        scale_val = math.ldexp(1.0, unbiased_exp)
+                        biased_exp = unbiased_exp + 127
+                        for dm in range(block_m):
+                            row_off = base_v + (m_start + dm) * inner_size + k_start
+                            for dk in range(32):
+                                scaled_v = flat_vals[row_off + dk] / scale_val
+                                qdata_flat[row_off + dk] = max(
+                                    -448.0, min(448.0, scaled_v)
+                                )
+
+                for dm in range(block_m):
+                    scale_grid[base_s + (m_start + dm) * num_k_blocks + kb_idx] = (
+                        biased_exp
+                    )
+
+    qdata_perm = zero_torch.reshape(
+        Tensor(qdata_flat, dtype=DType.float32),
+        (*batch_shape, outer_size, inner_size),
+    )
+    qdata_out = Tensor(
+        zero_torch.permute(qdata_perm, inv_perm).tolist(),
+        dtype=target_qdtype,
+    )
+
+    if swz_str == SwizzleType.NO_SWIZZLE.value:
+        scale_perm = zero_torch.reshape(
+            Tensor(scale_grid, dtype=DType.int32),
+            (*batch_shape, outer_size, num_k_blocks),
+        )
+    else:
+        swizzled_len = ((outer_size + 127) // 128) * ((inner_size + 127) // 128) * 512
+        packed_scales: list[int] = []
+        for b_idx in range(batch_numel):
+            s_slice = scale_grid[
+                b_idx * scale_plane_stride : (b_idx + 1) * scale_plane_stride
+            ]
+            padded = s_slice + [0] * (swizzled_len - len(s_slice))
+            packed_scales.extend(padded[:swizzled_len])
+        scale_perm = zero_torch.reshape(
+            Tensor(packed_scales, dtype=DType.int32),
+            (*batch_shape, 1, swizzled_len),
+        )
+    scale_out = Tensor(
+        zero_torch.permute(scale_perm, inv_perm).tolist(),
+        dtype=DType.uint8,
+    )
+    return (qdata_out, scale_out)
+
+
+def quantize_tensor_dual(
+    input: Tensor,
+    *,
+    dim: tuple[int, int],
+    scaling_type: ScalingType | str,
+    qdata_dtype: DTypeLike,
+    scaling_algorithm: ScalingAlgorithm | str,
+    swizzle_type: SwizzleType | str,
+    scaling_type_use_square_block_size: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Quantizes `input` along both `dim` and `dim[::-1]`, returning `(qdata0, scale0, qdata1, scale1)`.
+
+    Args:
+        input: Input tensor with at least 2 dimensions (`float16`, `bfloat16`, or `float32`).
+        dim: Ordered `(outer, inner)` quantization axes.
+        scaling_type: Block region size specification (e.g. `ScalingType.BlockWise1x32`).
+        qdata_dtype: Target quantized tensor dtype (e.g. `torch.float8_e4m3fn`).
+        scaling_algorithm: Scale computation algorithm (e.g. `ScalingAlgorithm.MXFP_E8M0_RU`).
+        swizzle_type: Output scale layout (`SwizzleType.SWIZZLE_32_4_4`).
+        scaling_type_use_square_block_size: Must be `False` for `quantize_tensor_dual`.
+
+    Returns:
+        4-tuple `(qdata0, scale0, qdata1, scale1)` for forward and reverse quantization directions.
+    """
+    if scaling_type_use_square_block_size:
+        raise ValueError(
+            "quantize_tensor_dual currently only supports scaling_type_use_square_block_size=False."
+        )
+    qdata0, scale0 = quantize_tensor(
+        input,
+        dim=dim,
+        scaling_type=scaling_type,
+        qdata_dtype=qdata_dtype,
+        scaling_algorithm=scaling_algorithm,
+        swizzle_type=swizzle_type,
+        scaling_type_use_square_block_size=False,
+    )
+    qdata1, scale1 = quantize_tensor(
+        input,
+        dim=(dim[1], dim[0]),
+        scaling_type=scaling_type,
+        qdata_dtype=qdata_dtype,
+        scaling_algorithm=scaling_algorithm,
+        swizzle_type=swizzle_type,
+        scaling_type_use_square_block_size=False,
+    )
+    return (qdata0, scale0, qdata1, scale1)
+
+
 def assert_int_or_pair(arg: Sequence[int] | int, arg_name: str, message: str) -> None:
     """Asserts that `arg` is an integer or a pair of integers.
 
@@ -4637,6 +4915,9 @@ def has_torch_function_variadic(*args: OpArg) -> bool:
 
 
 __all__ = [
+    "ScalingAlgorithm",
+    "ScalingType",
+    "SwizzleType",
     "activations",
     "adaptive_avg_pool1d",
     "adaptive_avg_pool2d",
@@ -4751,6 +5032,8 @@ __all__ = [
     "pixel_unshuffle",
     "poisson_nll_loss",
     "prelu",
+    "quantize_tensor",
+    "quantize_tensor_dual",
     "relu",
     "relu6",
     "relu_",

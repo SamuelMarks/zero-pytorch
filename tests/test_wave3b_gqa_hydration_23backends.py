@@ -77,7 +77,7 @@ EDGE_VALIDATED_BACKENDS: frozenset[str] = frozenset(
 
 def test_register_buffer_getattr_setattr_and_strict_parameter_annotations() -> None:
     """Verifies direct `self.<buf>` resolution after `register_buffer`, consistent `__setattr__` updates, and non-optional `weight: Parameter` annotations."""
-    assert torch.__version__ == "2.15.0"
+    assert torch.__version__ == "2.16.0"
 
     class BufferCarrier(nn.Module):
         """Module registering persistent and non-persistent buffers without direct `self.<attr> = ...` assignment."""

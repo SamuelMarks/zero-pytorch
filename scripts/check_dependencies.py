@@ -12,6 +12,7 @@ ALLOWED_MODULES: set[str] = {
     "pydantic",
     "cdd_python",
     "cdd",
+    "ml_switcheroo_types",
     "ml_switcheroo_ir",
     "ml_switcheroo_compiler",
     "zero_torch",

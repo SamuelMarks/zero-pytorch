@@ -2,14 +2,52 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import zero_torch
 from zero_torch._types import DeviceLike, OpArg
 from zero_torch.tensor import Tensor
+
+if TYPE_CHECKING:
+    from typing import TypeAlias
+
+
+@dataclass(frozen=True)
+class CollectiveConfig:
+    """Strongly typed per-collective execution configuration for `zero_torch.distributed`.
+
+    Attributes:
+        timeout: Optional non-negative timeout duration for the collective operation.
+        algorithm: Optional backend collective algorithm hint.
+    """
+
+    timeout: timedelta | None = None
+    algorithm: str | None = None
+
+
+CollectiveConfigLike: TypeAlias = "CollectiveConfig | Mapping[str, OpArg] | OpArg"
+
+
+def _validate_collective_config(config: CollectiveConfigLike) -> None:
+    """Validates an optional per-collective `config` argument.
+
+    Args:
+        config: Optional `CollectiveConfig`, mapping, or backend configuration token.
+
+    Raises:
+        ValueError: If `config` is a `CollectiveConfig` with a negative `timeout`.
+    """
+    if (
+        isinstance(config, CollectiveConfig)
+        and config.timeout is not None
+        and config.timeout.total_seconds() < 0.0
+    ):
+        raise ValueError("CollectiveConfig.timeout must be non-negative.")
 
 
 class Store:
@@ -828,6 +866,8 @@ def broadcast(
     group: ProcessGroup | None = None,
     async_op: bool = False,
     group_src: int | None = None,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Broadcasts the tensor to the whole group.
 
@@ -837,10 +877,12 @@ def broadcast(
         group: Process group to work on.
         async_op: Whether this op should be an async op.
         group_src: Source rank on `group`.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = (tensor, src, group, group_src)
     return Work() if async_op else None
 
@@ -896,6 +938,8 @@ def all_reduce(
     op: str = ReduceOp.SUM,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Reduces the tensor data across all machines in a way that all get the final result.
 
@@ -904,10 +948,12 @@ def all_reduce(
         op: One of the values from `torch.distributed.ReduceOp` enum.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     pg = group if group is not None else _DEFAULT_PG
     if pg is not None and pg.rank_buffers:
         peers = [tensor] + [b for r, b in pg.rank_buffers.items() if r != pg.rank]
@@ -920,6 +966,8 @@ def all_reduce_coalesced(
     op: str = ReduceOp.SUM,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Coalesced `all_reduce` across a list of tensors.
 
@@ -928,13 +976,15 @@ def all_reduce_coalesced(
         op: Reduction operation.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     t_list = [tensors] if isinstance(tensors, Tensor) else list(tensors)
     for t in t_list:
-        all_reduce(t, op=op, group=group, async_op=False)
+        all_reduce(t, op=op, group=group, async_op=False, config=config)
     return Work() if async_op else None
 
 
@@ -945,6 +995,8 @@ def reduce(
     group: ProcessGroup | None = None,
     async_op: bool = False,
     group_dst: int | None = None,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Reduces the tensor data across all machines to `dst`.
 
@@ -955,12 +1007,13 @@ def reduce(
         group: Process group to work on.
         async_op: Whether this op should be an async op.
         group_dst: Destination rank on `group`.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
     _ = (dst, group_dst)
-    return all_reduce(tensor, op=op, group=group, async_op=async_op)
+    return all_reduce(tensor, op=op, group=group, async_op=async_op, config=config)
 
 
 def all_gather(
@@ -968,6 +1021,8 @@ def all_gather(
     tensor: Tensor,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Gathers tensors from the whole group in a list.
 
@@ -976,10 +1031,12 @@ def all_gather(
         tensor: Tensor to be broadcast from current process.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = group
     if tensor_list:
         tensor_list[0].copy_(tensor)
@@ -991,6 +1048,8 @@ def all_gather_into_tensor(
     input_tensor: Tensor,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Gathers tensors from all ranks and puts them in a single `output_tensor`.
 
@@ -999,10 +1058,12 @@ def all_gather_into_tensor(
         input_tensor: Tensor to be gathered from current process.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = group
     output_tensor.copy_(input_tensor)
     return Work() if async_op else None
@@ -1013,6 +1074,8 @@ def all_gather_single(
     input_tensor: Tensor,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Alias for `all_gather_into_tensor`.
 
@@ -1021,12 +1084,13 @@ def all_gather_single(
         input_tensor: Input tensor.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
     return all_gather_into_tensor(
-        output_tensor, input_tensor, group=group, async_op=async_op
+        output_tensor, input_tensor, group=group, async_op=async_op, config=config
     )
 
 
@@ -1035,6 +1099,8 @@ def all_gather_coalesced(
     input_tensor_list: list[Tensor],
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Gathers input tensors from the whole group in a list in a coalesced manner.
 
@@ -1043,10 +1109,12 @@ def all_gather_coalesced(
         input_tensor_list: Input tensor list from current rank.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = group
     if output_tensor_lists and output_tensor_lists[0]:
         for dst_t, src_t in zip(output_tensor_lists[0], input_tensor_list):
@@ -1107,6 +1175,8 @@ def gather_into_tensor(
     group: ProcessGroup | None = None,
     async_op: bool = False,
     group_dst: int | None = None,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Gathers the input tensor from all ranks into a single output `gather_tensor` on `dst`.
 
@@ -1117,10 +1187,12 @@ def gather_into_tensor(
         group: Process group to work on.
         async_op: Whether this op should be an async op.
         group_dst: Destination rank on `group`.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = (dst, group, group_dst)
     if gather_tensor is not None:
         gather_tensor.copy_(tensor)
@@ -1134,6 +1206,8 @@ def gather_single(
     group: ProcessGroup | None = None,
     async_op: bool = False,
     group_dst: int | None = None,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Alias for `gather_into_tensor`.
 
@@ -1144,6 +1218,7 @@ def gather_single(
         group: Process group to work on.
         async_op: Whether this op should be an async op.
         group_dst: Destination rank on `group`.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
@@ -1155,6 +1230,7 @@ def gather_single(
         group=group,
         async_op=async_op,
         group_dst=group_dst,
+        config=config,
     )
 
 
@@ -1237,6 +1313,8 @@ def reduce_scatter(
     op: str = ReduceOp.SUM,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Reduces, then scatters a list of tensors to all processes in a group.
 
@@ -1246,10 +1324,12 @@ def reduce_scatter(
         op: Reduction operation.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = group
     if input_list:
         output.copy_(_apply_reduce_op(input_list, op))
@@ -1262,6 +1342,8 @@ def reduce_scatter_tensor(
     op: str = ReduceOp.SUM,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Reduces, then scatters a tensor across all ranks in a group.
 
@@ -1271,12 +1353,13 @@ def reduce_scatter_tensor(
         op: Reduction operation.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
     output.copy_(input)
-    return all_reduce(output, op=op, group=group, async_op=async_op)
+    return all_reduce(output, op=op, group=group, async_op=async_op, config=config)
 
 
 def reduce_scatter_single(
@@ -1285,6 +1368,8 @@ def reduce_scatter_single(
     group: ProcessGroup | None = None,
     async_op: bool = False,
     op: str = ReduceOp.SUM,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Alias for `reduce_scatter_tensor`.
 
@@ -1294,11 +1379,14 @@ def reduce_scatter_single(
         group: Process group to work on.
         async_op: Whether this op should be an async op.
         op: Reduction operation.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
-    return reduce_scatter_tensor(output, input, op=op, group=group, async_op=async_op)
+    return reduce_scatter_tensor(
+        output, input, op=op, group=group, async_op=async_op, config=config
+    )
 
 
 def all_to_all(
@@ -1331,6 +1419,8 @@ def all_to_all_single(
     input_split_sizes: Sequence[int] | None = None,
     group: ProcessGroup | None = None,
     async_op: bool = False,
+    *,
+    config: CollectiveConfigLike = None,
 ) -> Work | None:
     """Splits input tensor and scatters the split list to all processes in a group.
 
@@ -1341,10 +1431,12 @@ def all_to_all_single(
         input_split_sizes: Input split sizes per rank.
         group: Process group to work on.
         async_op: Whether this op should be an async op.
+        config: Optional backend-specific per-collective configuration.
 
     Returns:
         `Work` handle if `async_op=True`, else `None`.
     """
+    _validate_collective_config(config)
     _ = (output_split_sizes, input_split_sizes, group)
     output.copy_(input)
     return Work() if async_op else None
