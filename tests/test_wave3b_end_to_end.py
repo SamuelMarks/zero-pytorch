@@ -933,8 +933,11 @@ def test_symbolic_dim_and_wave3b_exhaustive_branches() -> None:
     )
     from zero_torch.nn.module import (
         _BytecodeOp,
+        _expand_raw_op,
         _filtered_instructions,
         _is_relevant_instruction,
+        _normalize_instructions,
+        _RawBytecodeOp,
     )
     from zero_torch.tensor import _ensure_compiler_mode, _traced_mode_if_active
     from zero_torch.tracing import _tracer
@@ -1242,6 +1245,65 @@ def test_symbolic_dim_and_wave3b_exhaustive_branches() -> None:
     assert all(
         op.opname not in {"CACHE", "EXTENDED_ARG", "NOP"} for op in filtered_ext_ops
     )
+    tuple_const_code = compile(
+        "(('alpha', 'beta'), ('alpha', 1), (1,), 'sym', 7, True, None)",
+        "<tuple_const_probe>",
+        "eval",
+    )
+    filtered_const_ops = _filtered_instructions(tuple_const_code)
+    assert len(filtered_const_ops) >= 1
+    assert _expand_raw_op(
+        _RawBytecodeOp(opname="LOAD_FAST_LOAD_FAST", offset=2, argval=("child", "self"))
+    ) == (
+        _BytecodeOp(opname="LOAD_FAST", offset=2, argval="child"),
+        _BytecodeOp(opname="LOAD_FAST", offset=2, argval="self"),
+    )
+    assert _expand_raw_op(
+        _RawBytecodeOp(opname="STORE_FAST_LOAD_FAST", offset=4, argval=("tmp", "tmp"))
+    ) == (
+        _BytecodeOp(opname="STORE_FAST", offset=4, argval="tmp"),
+        _BytecodeOp(opname="LOAD_FAST", offset=4, argval="tmp"),
+    )
+    assert _expand_raw_op(
+        _RawBytecodeOp(opname="STORE_FAST_STORE_FAST", offset=6, argval=("a", "b"))
+    ) == (
+        _BytecodeOp(opname="STORE_FAST", offset=6, argval="a"),
+        _BytecodeOp(opname="STORE_FAST", offset=6, argval="b"),
+    )
+    assert _expand_raw_op(
+        _RawBytecodeOp(
+            opname="LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+            offset=8,
+            argval=("child", "self"),
+        )
+    ) == (
+        _BytecodeOp(opname="LOAD_FAST", offset=8, argval="child"),
+        _BytecodeOp(opname="LOAD_FAST", offset=8, argval="self"),
+    )
+    assert _expand_raw_op(
+        _RawBytecodeOp(opname="LOAD_FAST_BORROW", offset=10, argval="self")
+    ) == (_BytecodeOp(opname="LOAD_FAST", offset=10, argval="self"),)
+    assert _expand_raw_op(
+        _RawBytecodeOp(opname="LOAD_FAST_LOAD_FAST", offset=12, argval=None)
+    ) == (_BytecodeOp(opname="LOAD_FAST_LOAD_FAST", offset=12, argval=None),)
+    assert _expand_raw_op(
+        _RawBytecodeOp(opname="LOAD_CONST", offset=14, argval=("alpha", "beta"))
+    ) == (_BytecodeOp(opname="LOAD_CONST", offset=14, argval=None),)
+    assert _normalize_instructions([]) == []
+    assert _normalize_instructions(
+        [
+            _RawBytecodeOp(opname="CACHE", offset=0, argval=0),
+            _RawBytecodeOp(
+                opname="LOAD_FAST_LOAD_FAST", offset=2, argval=("child", "self")
+            ),
+            _RawBytecodeOp(opname="STORE_ATTR", offset=4, argval="child"),
+            _RawBytecodeOp(opname="NOP", offset=6, argval=None),
+        ]
+    ) == [
+        _BytecodeOp(opname="LOAD_FAST", offset=2, argval="child"),
+        _BytecodeOp(opname="LOAD_FAST", offset=2, argval="self"),
+        _BytecodeOp(opname="STORE_ATTR", offset=4, argval="child"),
+    ]
 
     # 7. `tensor.py` and `zero_torch/__init__.py` bitwise/logical ops, mode guards, and traced top-level ops
     compiler_config.eager_mode = False

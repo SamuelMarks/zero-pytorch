@@ -189,6 +189,15 @@ _INTERNAL_MODULE_STATE_NAMES: frozenset[str] = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _RawBytecodeOp:
+    """Pre-expansion bytecode instruction record eliminating `Any` at the `dis.Instruction` boundary."""
+
+    opname: str
+    offset: int
+    argval: str | int | tuple[str, str] | None
+
+
 @dataclass(frozen=True)
 class _BytecodeOp:
     """Strictly typed bytecode instruction record eliminating `Any` from `dis.Instruction`."""
@@ -210,11 +219,58 @@ def _is_relevant_instruction(op: _BytecodeOp) -> bool:
     return op.opname not in _IGNORED_BYTECODE_OPS
 
 
+_SINGLE_FAST_OP_ALIASES: dict[str, str] = {
+    "LOAD_FAST_BORROW": "LOAD_FAST",
+}
+
 _FUSED_FAST_PAIR_OPS: dict[str, tuple[str, str]] = {
     "LOAD_FAST_LOAD_FAST": ("LOAD_FAST", "LOAD_FAST"),
+    "LOAD_FAST_BORROW_LOAD_FAST_BORROW": ("LOAD_FAST", "LOAD_FAST"),
+    "LOAD_FAST_LOAD_FAST_BORROW": ("LOAD_FAST", "LOAD_FAST"),
+    "LOAD_FAST_BORROW_LOAD_FAST": ("LOAD_FAST", "LOAD_FAST"),
     "STORE_FAST_LOAD_FAST": ("STORE_FAST", "LOAD_FAST"),
+    "STORE_FAST_LOAD_FAST_BORROW": ("STORE_FAST", "LOAD_FAST"),
     "STORE_FAST_STORE_FAST": ("STORE_FAST", "STORE_FAST"),
 }
+
+
+def _expand_raw_op(op: _RawBytecodeOp) -> tuple[_BytecodeOp, ...]:
+    """Expands a pre-normalized `_RawBytecodeOp` into one or two canonical `_BytecodeOp` records.
+
+    Expands Python 3.13+ fused fast-local superinstructions into pairs of single-operand
+    `_BytecodeOp` records, normalizes Python 3.14+ `LOAD_FAST_BORROW` to `LOAD_FAST`, and
+    projects non-fused tuple constant payloads to `None`.
+
+    Args:
+        op: Pre-expansion `_RawBytecodeOp` instruction record.
+
+    Returns:
+        Tuple of one or two canonical `_BytecodeOp` records.
+    """
+    fused_pair = _FUSED_FAST_PAIR_OPS.get(op.opname)
+    if fused_pair is not None and isinstance(op.argval, tuple):
+        return (
+            _BytecodeOp(opname=fused_pair[0], offset=op.offset, argval=op.argval[0]),
+            _BytecodeOp(opname=fused_pair[1], offset=op.offset, argval=op.argval[1]),
+        )
+    canon_op = _SINGLE_FAST_OP_ALIASES.get(op.opname, op.opname)
+    clean_arg: str | int | None = None if isinstance(op.argval, tuple) else op.argval
+    return (_BytecodeOp(opname=canon_op, offset=op.offset, argval=clean_arg),)
+
+
+def _normalize_instructions(raw_ops: Iterable[_RawBytecodeOp]) -> list[_BytecodeOp]:
+    """Expands raw bytecode records and filters out non-semantic padding/cache instructions.
+
+    Args:
+        raw_ops: Sequence or iterable of pre-expansion `_RawBytecodeOp` records.
+
+    Returns:
+        Ordered list of relevant canonical `_BytecodeOp` records.
+    """
+    expanded: list[_BytecodeOp] = []
+    for raw_op in raw_ops:
+        expanded.extend(_expand_raw_op(raw_op))
+    return list(filter(_is_relevant_instruction, expanded))
 
 
 def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
@@ -226,33 +282,27 @@ def _filtered_instructions(code: CodeType) -> list[_BytecodeOp]:
     Returns:
         Ordered list of filtered `_BytecodeOp` records.
     """
-    raw_ops: list[_BytecodeOp] = []
+    raw_ops: list[_RawBytecodeOp] = []
     for ins in dis.get_instructions(code):
         raw_arg = ins.argval
-        fused_pair = _FUSED_FAST_PAIR_OPS.get(ins.opname)
-        if (
-            fused_pair is not None
-            and isinstance(raw_arg, tuple)
-            and len(raw_arg) == 2
-            and isinstance(raw_arg[0], str)
-            and isinstance(raw_arg[1], str)
-        ):
-            raw_ops.append(
-                _BytecodeOp(opname=fused_pair[0], offset=ins.offset, argval=raw_arg[0])
+        coerced_arg: str | int | tuple[str, str] | None = (
+            (raw_arg[0], raw_arg[1])
+            if (
+                isinstance(raw_arg, tuple)
+                and len(raw_arg) == 2
+                and isinstance(raw_arg[0], str)
+                and isinstance(raw_arg[1], str)
             )
-            raw_ops.append(
-                _BytecodeOp(opname=fused_pair[1], offset=ins.offset, argval=raw_arg[1])
+            else (
+                raw_arg
+                if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)
+                else None
             )
-            continue
-        clean_arg: str | int | None = (
-            raw_arg
-            if isinstance(raw_arg, (str, int)) and not isinstance(raw_arg, bool)
-            else None
         )
         raw_ops.append(
-            _BytecodeOp(opname=ins.opname, offset=ins.offset, argval=clean_arg)
+            _RawBytecodeOp(opname=ins.opname, offset=ins.offset, argval=coerced_arg)
         )
-    return list(filter(_is_relevant_instruction, raw_ops))
+    return _normalize_instructions(raw_ops)
 
 
 def _match_self_store_at(
